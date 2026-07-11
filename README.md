@@ -37,7 +37,7 @@ resampler.flush(&mut output);
 assert!(!output.is_empty());
 ```
 
-## API
+## API 
 
 The crate's public surface is the `Resampler` trait, implemented by `PolyphaseResampler`. Input and output are a single mono `f32` channel; channel handling and sample-format conversion are out of scope.
 
