@@ -1,4 +1,14 @@
 <!-- markdownlint-disable MD033 MD041 MD059 -->
+
+<p align="center">
+  <a href="https://decibri.com">
+    <img
+      src="https://github.com/user-attachments/assets/02e016d4-61d1-4217-905e-6eb2ec2b6451"
+      alt="Decibri mcp-listen"
+      width="100%">
+  </a>
+</p>
+
 # decibri-resampler
 
 A streaming, anti-aliased sample-rate resampler for mono `f32` audio.
