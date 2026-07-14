@@ -3,8 +3,8 @@
 <p align="center">
   <a href="https://decibri.com">
     <img
-      src="https://github.com/user-attachments/assets/5e2a3f52-e603-4e40-a1f6-2fe8fa4920f0"
-      alt="Decibri mcp-listen"
+      src="https://github.com/user-attachments/assets/4485b93b-4a38-4d41-960c-1ea36e6c15b8"
+      alt="Decibri Resampler"
       width="100%">
   </a>
 </p>
