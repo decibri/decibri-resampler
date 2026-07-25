@@ -35,22 +35,30 @@ pub(crate) struct Prototype {
 /// controlling Nyquist base `control`, designed to `design_db` attenuation:
 /// `numtaps = (design_db - 7.95) / (2.285 * pi * width) + 1`, with
 /// `width = 2 * transition / fs_op` and `transition = 0.025 * control`.
-fn kaiser_len(fs_op: f64, control: f64, design_db: f64) -> usize {
+///
+/// Returns `u64`: an extreme rate pair can yield a length past `usize::MAX` on
+/// a 32-bit target, and the length must survive intact so the constructor's
+/// cap check can reject the pair instead of wrapping.
+fn kaiser_len(fs_op: f64, control: f64, design_db: f64) -> u64 {
     let transition = 0.025 * control;
     let width = 2.0 * transition / fs_op;
     let n0 = (design_db - 7.95) / (2.285 * PI * width) + 1.0;
-    n0.ceil() as usize
+    n0.ceil() as u64
 }
 
 /// The prototype length the exact engine uses for this rate pair and decimation
 /// factor `m`: the Kaiser length at operating rate `m * out_rate`, rounded up so
 /// `N - 1` is a multiple of `2 * m`. Shared with [`build_prototype`] as the one
 /// source of truth for the exact-engine length.
-pub(crate) fn exact_prototype_len(in_rate: u32, out_rate: u32, m: u32, design_db: f64) -> usize {
+///
+/// All length arithmetic is in `u64` so it cannot overflow on a 32-bit target
+/// (`2 * m` alone can exceed `usize::MAX` there); callers compare the result
+/// against the tap cap before narrowing.
+pub(crate) fn exact_prototype_len(in_rate: u32, out_rate: u32, m: u32, design_db: f64) -> u64 {
     let fs_op = f64::from(m) * f64::from(out_rate);
     let control = f64::from(in_rate.min(out_rate));
     let mut n = kaiser_len(fs_op, control, design_db);
-    let two_m = 2 * m as usize;
+    let two_m = 2 * u64::from(m);
     let rem = (n - 1) % two_m;
     if rem != 0 {
         n += two_m - rem;
@@ -61,13 +69,14 @@ pub(crate) fn exact_prototype_len(in_rate: u32, out_rate: u32, m: u32, design_db
 /// The prototype length the general engine uses for this rate pair and phase
 /// count: the Kaiser length at operating rate `phases * in_rate`, rounded up to
 /// an odd length. Shared with [`build_oversampled_prototype`] as the one source
-/// of truth for the general-engine length.
+/// of truth for the general-engine length. Returns `u64` for the same
+/// overflow-safety reason as [`exact_prototype_len`].
 pub(crate) fn general_prototype_len(
     in_rate: u32,
     out_rate: u32,
     phases: usize,
     design_db: f64,
-) -> usize {
+) -> u64 {
     let fs_op = phases as f64 * f64::from(in_rate);
     let control = f64::from(in_rate.min(out_rate));
     let mut n = kaiser_len(fs_op, control, design_db);
@@ -77,33 +86,16 @@ pub(crate) fn general_prototype_len(
     n
 }
 
-/// Builds the windowed-sinc prototype for the rate pair `in_rate` to `out_rate`
-/// and decimation factor `m` (the denominator of the reduced ratio
-/// `out/in = L/M`), designed to `design_db` stopband attenuation.
+/// Builds a Kaiser-windowed sinc lowpass of odd length `n` with cutoff `wc`
+/// (radians per sample at the operating rate) and window shape `beta`,
+/// normalized to unity DC gain.
 ///
-/// Geometry is referenced to the controlling rate `min(in_rate, out_rate)`:
-/// passband edge `0.475`, stopband edge `0.5`, transition `0.025`, and cutoff
-/// at the transition midpoint `0.4875`, all times the controlling rate. The
-/// prototype is designed at the common rate `fs_op = m * out_rate`. The length
-/// comes from the Kaiser formula, then is rounded up so that `N - 1` is a
-/// multiple of `2 * m`, making the group delay an exact integer number of
-/// output samples.
-pub(crate) fn build_prototype(in_rate: u32, out_rate: u32, m: u32, design_db: f64) -> Prototype {
-    let fs_op = f64::from(m) * f64::from(out_rate); // common rate M*fout = L*fin
-    let control = f64::from(in_rate.min(out_rate)); // base of the controlling Nyquist
-    let cutoff = 0.4875 * control; // transition midpoint
-
-    // Kaiser parameters (A > 50 regime for the beta formula).
-    let beta = 0.1102 * (design_db - 8.7);
-
-    // Length from the Kaiser formula, rounded so (N - 1) is a multiple of 2 * M
-    // (the group delay (N - 1) / (2 * M) is then an exact integer count of output
-    // samples). exact_prototype_len is the one source of truth for this length.
-    let n = exact_prototype_len(in_rate, out_rate, m, design_db);
-    let two_m = 2 * m as usize;
-
+/// Shared by [`build_prototype`] and [`build_oversampled_prototype`]. The
+/// evaluation order is fixed (per-tap sinc times window, then a single
+/// ascending normalization sum) and uses only the deterministic special
+/// functions, so coefficients are reproducible bit-for-bit across platforms.
+fn windowed_sinc(n: usize, wc: f64, beta: f64) -> Vec<f64> {
     let center = (n - 1) / 2; // integer (N is odd here)
-    let wc = 2.0 * PI * cutoff / fs_op; // cutoff in radians/sample at fs_op
     let i0_beta = special::i0(beta);
 
     let mut coeffs = vec![0.0_f64; n];
@@ -133,6 +125,38 @@ pub(crate) fn build_prototype(in_rate: u32, out_rate: u32, m: u32, design_db: f6
         *c *= inv;
     }
 
+    coeffs
+}
+
+/// Builds the windowed-sinc prototype for the rate pair `in_rate` to `out_rate`
+/// and decimation factor `m` (the denominator of the reduced ratio
+/// `out/in = L/M`), designed to `design_db` stopband attenuation.
+///
+/// Geometry is referenced to the controlling rate `min(in_rate, out_rate)`:
+/// passband edge `0.475`, stopband edge `0.5`, transition `0.025`, and cutoff
+/// at the transition midpoint `0.4875`, all times the controlling rate. The
+/// prototype is designed at the common rate `fs_op = m * out_rate`. The length
+/// comes from the Kaiser formula, then is rounded up so that `N - 1` is a
+/// multiple of `2 * m`, making the group delay an exact integer number of
+/// output samples.
+pub(crate) fn build_prototype(in_rate: u32, out_rate: u32, m: u32, design_db: f64) -> Prototype {
+    let fs_op = f64::from(m) * f64::from(out_rate); // common rate M*fout = L*fin
+    let control = f64::from(in_rate.min(out_rate)); // base of the controlling Nyquist
+    let cutoff = 0.4875 * control; // transition midpoint
+
+    // Kaiser parameters (A > 50 regime for the beta formula).
+    let beta = 0.1102 * (design_db - 8.7);
+
+    // Length from the Kaiser formula, rounded so (N - 1) is a multiple of 2 * M
+    // (the group delay (N - 1) / (2 * M) is then an exact integer count of output
+    // samples). exact_prototype_len is the one source of truth for this length.
+    // The narrowing is safe: callers reject any pair over the tap cap first.
+    let n = exact_prototype_len(in_rate, out_rate, m, design_db) as usize;
+    let two_m = 2 * m as usize;
+
+    let wc = 2.0 * PI * cutoff / fs_op; // cutoff in radians/sample at fs_op
+    let coeffs = windowed_sinc(n, wc, beta);
+
     Prototype {
         coeffs,
         num_taps: n,
@@ -161,36 +185,12 @@ pub(crate) fn build_oversampled_prototype(
 
     let beta = 0.1102 * (design_db - 8.7);
     // Length from the Kaiser formula, rounded up to an odd length so the center
-    // is a sample. general_prototype_len is the one source of truth.
-    let n = general_prototype_len(in_rate, out_rate, phases, design_db);
+    // is a sample. general_prototype_len is the one source of truth. The
+    // narrowing is safe: callers reject any pair over the tap cap first.
+    let n = general_prototype_len(in_rate, out_rate, phases, design_db) as usize;
 
-    let center = (n - 1) / 2;
     let wc = 2.0 * PI * cutoff / fs_op;
-    let i0_beta = special::i0(beta);
-
-    let mut coeffs = vec![0.0_f64; n];
-    for (i, coeff) in coeffs.iter_mut().enumerate() {
-        let offset = i as i64 - center as i64;
-        let ideal = if offset == 0 {
-            wc / PI
-        } else {
-            let off = offset as f64;
-            special::sin(wc * off) / (PI * off)
-        };
-        let t = (i as f64 - center as f64) / center as f64;
-        let arg = beta * (1.0 - t * t).max(0.0).sqrt();
-        let window = special::i0(arg) / i0_beta;
-        *coeff = ideal * window;
-    }
-
-    let mut sum = 0.0_f64;
-    for &c in &coeffs {
-        sum += c;
-    }
-    let inv = 1.0 / sum;
-    for c in &mut coeffs {
-        *c *= inv;
-    }
+    let coeffs = windowed_sinc(n, wc, beta);
 
     (coeffs, n)
 }

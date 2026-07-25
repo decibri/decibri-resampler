@@ -19,7 +19,22 @@
 use crate::kernel;
 use crate::resampler::Resampler;
 use crate::ResamplerError;
+
+// Diagnostics shim: with the `tracing` feature enabled the emit sites below
+// forward to `tracing`; without it they expand to nothing and the crate has no
+// tracing dependency. The macro definitions keep the call sites identical in
+// both configurations.
+#[cfg(feature = "tracing")]
 use tracing::{debug, warn};
+
+#[cfg(not(feature = "tracing"))]
+macro_rules! debug {
+    ($($arg:tt)*) => {};
+}
+#[cfg(not(feature = "tracing"))]
+macro_rules! warn {
+    ($($arg:tt)*) => {};
+}
 
 /// Phases the arbitrary-ratio general engine oversamples its prototype to.
 const GENERAL_PHASES: usize = 512;
@@ -31,14 +46,20 @@ const GENERAL_PHASES: usize = 512;
 /// general table is fixed at `GENERAL_PHASES * tpp`. Every common audio rate
 /// reduces to `L <= 640` when converting to 16 kHz or 48 kHz (the largest is
 /// 11025, with `L = 640`), so 1024 routes all of them to the exact engine with
-/// margin while keeping the exact table near or below the general table's size.
-/// Only genuinely large-`L` rates (oddball or pathological integer rates, whose
-/// exact table would be many megabytes) fall through to the bounded general
-/// engine.
+/// margin while keeping the exact table the same order of size as the general
+/// table (about 1.26x at `L = 1024`). Only genuinely large-`L` rates (oddball
+/// or pathological integer rates, whose exact table would be many megabytes)
+/// fall through to the bounded general engine.
 const MAX_EXACT_PHASES: usize = 1024;
 
 /// Maximum supported windowed-sinc prototype length, in taps. Construction
 /// rejects a rate pair whose prototype would exceed this length.
+///
+/// The cap bounds everything downstream that scales with the prototype: the
+/// phase-decomposed coefficient table holds at most about this many f32 values
+/// (roughly 16 MiB) plus one partial row of zero padding, construction work is
+/// linear in it, and the input-history ring and per-output tap loop are bounded
+/// by `tpp = N / L`, which cannot exceed it.
 const MAX_FILTER_TAPS: usize = 1 << 22;
 
 /// Greatest common divisor (Euclid).
@@ -79,12 +100,12 @@ impl ExactEngine {
         // unity passband gain. Indices at or past N are the zero padding.
         let l_f = l as f64;
         let mut table = vec![0.0_f32; l * tpp];
-        for (flat, slot) in table.iter_mut().enumerate() {
-            let p = flat / tpp;
-            let j = flat % tpp;
-            let idx = p + l * j;
-            if idx < n {
-                *slot = (proto.coeffs[idx] * l_f) as f32;
+        for (p, row) in table.chunks_exact_mut(tpp).enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                let idx = p + l * j;
+                if idx < n {
+                    *slot = (proto.coeffs[idx] * l_f) as f32;
+                }
             }
         }
 
@@ -194,21 +215,24 @@ impl GeneralEngine {
         // Phase p, tap j is h[p + phases*j], scaled by `phases` for unity gain.
         let scale = phases as f64;
         let mut table = vec![0.0_f32; phases * tpp];
-        for (flat, slot) in table.iter_mut().enumerate() {
-            let p = flat / tpp;
-            let j = flat % tpp;
-            let idx = p + phases * j;
-            if idx < n {
-                *slot = (coeffs[idx] * scale) as f32;
+        for (p, row) in table.chunks_exact_mut(tpp).enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                let idx = p + phases * j;
+                if idx < n {
+                    *slot = (coeffs[idx] * scale) as f32;
+                }
             }
         }
 
         // Impulse response peak (group delay) at output index
         // round((N-1) * out / (2 * phases * in)), since y[n] = h(n*in/out) and h
-        // peaks at its center (N-1)/(2*phases) input samples.
+        // peaks at its center (N-1)/(2*phases) input samples. The narrowing
+        // saturates: a pathological ratio (out/in beyond roughly 4e7) constructs
+        // with a latency past a 32-bit usize, and the reported value must clamp
+        // to usize::MAX rather than wrap to a meaningless one.
         let num = (n as u64 - 1) * u64::from(out_rate);
         let den = 2 * phases as u64 * u64::from(in_rate);
-        let latency = ((num + den / 2) / den) as usize;
+        let latency = usize::try_from((num + den / 2) / den).unwrap_or(usize::MAX);
 
         Self {
             in_rate: u64::from(in_rate),
@@ -231,35 +255,51 @@ impl GeneralEngine {
         let tpp = self.tpp;
         let head = self.head;
         let eta = self.eta;
-        let base_p = self.phase * tpp;
-        // The next phase for interpolation; the top phase wraps to phase 0 of the
-        // next input sample (tap j+1).
+        // The current phase's taps, and the next phase's for interpolation. The
+        // wrap test (top phase interpolates toward phase 0 of the next input
+        // sample, tap j+1) is invariant over the tap loop, so it is decided
+        // once here and each branch holds its two tap slices; the per-tap
+        // arithmetic and accumulation order are identical in both branches.
+        let taps_p = &self.table[self.phase * tpp..(self.phase + 1) * tpp];
         let wrap = self.phase + 1 == self.phases;
-        let base_next = if wrap { 0 } else { (self.phase + 1) * tpp };
-
-        let coef = |j: usize| -> f64 {
-            let a = self.table[base_p + j] as f64;
-            let b = if wrap {
-                if j + 1 < tpp {
-                    self.table[base_next + j + 1] as f64
-                } else {
-                    0.0
-                }
-            } else {
-                self.table[base_next + j] as f64
-            };
-            a + eta * (b - a)
-        };
 
         let mut acc = 0.0_f64;
-        let mut j = 0usize;
-        while j <= head {
-            acc += coef(j) * self.ring[head - j] as f64;
-            j += 1;
-        }
-        while j < tpp {
-            acc += coef(j) * self.ring[head + tpp - j] as f64;
-            j += 1;
+        if wrap {
+            let taps_next = &self.table[0..tpp];
+            let coef = |j: usize| -> f64 {
+                let a = taps_p[j] as f64;
+                let b = if j + 1 < tpp {
+                    taps_next[j + 1] as f64
+                } else {
+                    0.0
+                };
+                a + eta * (b - a)
+            };
+            let mut j = 0usize;
+            while j <= head {
+                acc += coef(j) * self.ring[head - j] as f64;
+                j += 1;
+            }
+            while j < tpp {
+                acc += coef(j) * self.ring[head + tpp - j] as f64;
+                j += 1;
+            }
+        } else {
+            let taps_next = &self.table[(self.phase + 1) * tpp..(self.phase + 2) * tpp];
+            let coef = |j: usize| -> f64 {
+                let a = taps_p[j] as f64;
+                let b = taps_next[j] as f64;
+                a + eta * (b - a)
+            };
+            let mut j = 0usize;
+            while j <= head {
+                acc += coef(j) * self.ring[head - j] as f64;
+                j += 1;
+            }
+            while j < tpp {
+                acc += coef(j) * self.ring[head + tpp - j] as f64;
+                j += 1;
+            }
         }
         acc as f32
     }
@@ -318,6 +358,22 @@ enum Engine {
     General(GeneralEngine),
 }
 
+/// Streaming lifecycle of a [`PolyphaseResampler`], enforced in every build.
+///
+/// `Fresh` (no samples since construction or the last reset) moves to `Active`
+/// on the first non-empty [`process`](Resampler::process). A
+/// [`flush`](Resampler::flush) drains the tail only from `Active` and always
+/// lands in `Flushed`, so a flush with no preceding input appends nothing and
+/// a repeated flush is idempotent. A `process` in `Flushed` first resets the
+/// engine and starts a new stream, so the drained state can never leak into
+/// later output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    Fresh,
+    Active,
+    Flushed,
+}
+
 /// A streaming sample-rate resampler.
 ///
 /// Construct it with [`PolyphaseResampler::new`] for an input and output rate,
@@ -334,17 +390,30 @@ enum Engine {
 /// ```
 pub struct PolyphaseResampler {
     engine: Engine,
-    /// Set by [`flush`](Resampler::flush), cleared by
-    /// [`reset`](Resampler::reset) and at construction. Backs the debug-only
-    /// process-after-flush-without-reset contract check.
-    flushed: bool,
+    in_rate: u32,
+    out_rate: u32,
+    state: StreamState,
+}
+
+impl std::fmt::Debug for PolyphaseResampler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolyphaseResampler")
+            .field("in_rate", &self.in_rate)
+            .field("out_rate", &self.out_rate)
+            .field("engine", &self.engine_path())
+            .field("latency_samples", &self.latency_samples())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PolyphaseResampler {
     /// Creates a resampler converting from `in_rate` to `out_rate` (both in Hz).
     ///
-    /// Returns [`ResamplerError::ZeroSampleRate`] if either rate is zero. The
-    /// rate pair is fixed for the lifetime of the instance.
+    /// Returns [`ResamplerError::ZeroSampleRate`] if either rate is zero, and
+    /// [`ResamplerError::RatePairUnsupported`] if the pair's anti-aliasing
+    /// prototype would exceed the crate's maximum supported filter length
+    /// (reachable only for pathological integer rates, never for real audio
+    /// rates). The rate pair is fixed for the lifetime of the instance.
     pub fn new(in_rate: u32, out_rate: u32) -> Result<Self, ResamplerError> {
         if in_rate == 0 || out_rate == 0 {
             warn!(
@@ -366,7 +435,9 @@ impl PolyphaseResampler {
             );
             return Ok(Self {
                 engine: Engine::Identity,
-                flushed: false,
+                in_rate,
+                out_rate,
+                state: StreamState::Fresh,
             });
         }
 
@@ -388,7 +459,7 @@ impl PolyphaseResampler {
                 kernel::DESIGN_STOPBAND_DB,
             )
         };
-        if taps > MAX_FILTER_TAPS {
+        if taps > MAX_FILTER_TAPS as u64 {
             warn!(
                 in_rate = in_rate,
                 out_rate = out_rate,
@@ -407,7 +478,9 @@ impl PolyphaseResampler {
         };
         let resampler = Self {
             engine,
-            flushed: false,
+            in_rate,
+            out_rate,
+            state: StreamState::Fresh,
         };
         debug!(
             in_rate = in_rate,
@@ -435,7 +508,9 @@ impl PolyphaseResampler {
     fn new_forced_general(in_rate: u32, out_rate: u32) -> Self {
         Self {
             engine: Engine::General(GeneralEngine::new(in_rate, out_rate)),
-            flushed: false,
+            in_rate,
+            out_rate,
+            state: StreamState::Fresh,
         }
     }
 
@@ -475,7 +550,15 @@ enum EngineKind {
 
 impl Resampler for PolyphaseResampler {
     fn process(&mut self, input: &[f32], output: &mut Vec<f32>) {
-        debug_assert!(!self.flushed, "process called after flush without reset");
+        // A flushed instance starts a new stream: reset first, so processing
+        // can never continue from the drained state. This holds in release
+        // builds, not only under debug assertions.
+        if self.state == StreamState::Flushed {
+            self.reset();
+        }
+        if !input.is_empty() {
+            self.state = StreamState::Active;
+        }
         match &mut self.engine {
             Engine::Identity => output.extend_from_slice(input),
             Engine::Exact(e) => e.process(input, output),
@@ -484,13 +567,18 @@ impl Resampler for PolyphaseResampler {
     }
 
     fn flush(&mut self, output: &mut Vec<f32>) {
+        #[cfg(feature = "tracing")]
         let before = output.len();
-        match &mut self.engine {
-            Engine::Identity => {}
-            Engine::Exact(e) => e.flush(output),
-            Engine::General(e) => e.flush(output),
+        // Drain only from Active: a flush with no preceding input appends
+        // nothing, and a repeated flush is idempotent.
+        if self.state == StreamState::Active {
+            match &mut self.engine {
+                Engine::Identity => {}
+                Engine::Exact(e) => e.flush(output),
+                Engine::General(e) => e.flush(output),
+            }
         }
-        self.flushed = true;
+        self.state = StreamState::Flushed;
         debug!(tail = output.len() - before, "flushed resampler tail");
     }
 
@@ -512,7 +600,7 @@ impl Resampler for PolyphaseResampler {
             Engine::Exact(e) => e.reset(),
             Engine::General(e) => e.reset(),
         }
-        self.flushed = false;
+        self.state = StreamState::Fresh;
         debug!(path = self.engine_path(), "reset resampler state");
     }
 }
@@ -633,6 +721,23 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_length_arithmetic_is_rejected() {
+        // 3_000_000_001 -> 1000 is coprime and reduces to L = 1000, M =
+        // 3_000_000_001, routing to the exact engine's length computation,
+        // where 2 * M alone exceeds usize::MAX on a 32-bit target. The length
+        // arithmetic runs in u64, so on every target the pair is cleanly
+        // rejected against the tap cap instead of wrapping (which could accept
+        // the pair with a degenerate length and NaN coefficients).
+        assert!(matches!(
+            PolyphaseResampler::new(3_000_000_001, 1000),
+            Err(ResamplerError::RatePairUnsupported {
+                in_rate: 3_000_000_001,
+                out_rate: 1000,
+            })
+        ));
+    }
+
+    #[test]
     fn cap_boundary_is_enforced() {
         // 316_800_000 -> 16_000 reduces to L=1, M=19_800 with a 4_197_601-tap
         // prototype, just over MAX_FILTER_TAPS: rejected before allocation.
@@ -668,8 +773,8 @@ mod tests {
 
     #[test]
     fn process_after_flush_then_reset_is_ok() {
-        // The documented flow process -> flush -> reset -> process must not trip
-        // the debug-only process-after-flush contract check.
+        // The documented flow process -> flush -> reset -> process restarts the
+        // stream cleanly.
         let input = signal(500);
         let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
         let mut a = Vec::new();
@@ -680,6 +785,109 @@ mod tests {
         r.process(&input, &mut b);
         r.flush(&mut b);
         assert!(!b.is_empty());
+    }
+
+    #[test]
+    fn process_after_flush_without_reset_starts_a_new_stream() {
+        // Without an intervening reset, a process after flush must behave
+        // exactly like reset-then-process (a fresh stream), never continue
+        // from the drained state on a shifted decimation grid. Cover both a
+        // downsampling (M > 1) exact pair and the general engine.
+        let input = signal(1500);
+        for &(in_rate, out_rate) in &[(48000u32, 16000u32), (44101u32, 16000u32)] {
+            let fresh = collect_single(in_rate, out_rate, &input);
+            let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let mut a = Vec::new();
+            r.process(&input, &mut a);
+            r.flush(&mut a);
+            let mut b = Vec::new();
+            r.process(&input, &mut b);
+            r.flush(&mut b);
+            assert_bit_identical(&a, &fresh, &format!("{in_rate}->{out_rate} first stream"));
+            assert_bit_identical(
+                &b,
+                &fresh,
+                &format!("{in_rate}->{out_rate} process after flush without reset"),
+            );
+        }
+    }
+
+    #[test]
+    fn flush_is_idempotent() {
+        // A second flush without intervening input must append nothing, for
+        // both engines and for identity.
+        for &(in_rate, out_rate) in &[
+            (48000u32, 16000u32),
+            (44101u32, 16000u32),
+            (16000u32, 16000u32),
+        ] {
+            let input = signal(500);
+            let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let mut out = Vec::new();
+            r.process(&input, &mut out);
+            r.flush(&mut out);
+            let after_first = out.len();
+            r.flush(&mut out);
+            assert_eq!(
+                out.len(),
+                after_first,
+                "{in_rate}->{out_rate}: second flush must append nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn flush_without_input_appends_nothing() {
+        // A flush on an instance that processed no samples (no process call,
+        // or only empty ones) must not emit a tail of zeros, for both engines.
+        for &(in_rate, out_rate) in &[(48000u32, 16000u32), (44101u32, 16000u32)] {
+            let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let mut out = Vec::new();
+            r.flush(&mut out);
+            assert!(
+                out.is_empty(),
+                "{in_rate}->{out_rate}: flush before any input must append nothing"
+            );
+
+            let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let mut out = Vec::new();
+            r.process(&[], &mut out);
+            r.flush(&mut out);
+            assert!(
+                out.is_empty(),
+                "{in_rate}->{out_rate}: flush after only empty input must append nothing"
+            );
+
+            // After a reset the suppression applies again.
+            let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let mut out = Vec::new();
+            r.process(&signal(100), &mut out);
+            r.flush(&mut out);
+            r.reset();
+            let len = out.len();
+            r.flush(&mut out);
+            assert_eq!(
+                out.len(),
+                len,
+                "{in_rate}->{out_rate}: flush after reset with no input must append nothing"
+            );
+
+            // An empty process on a flushed instance restarts the stream but
+            // feeds no samples, so the following flush must also append
+            // nothing.
+            let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let mut out = Vec::new();
+            r.process(&signal(100), &mut out);
+            r.flush(&mut out);
+            let len = out.len();
+            r.process(&[], &mut out);
+            r.flush(&mut out);
+            assert_eq!(
+                out.len(),
+                len,
+                "{in_rate}->{out_rate}: flush after only an empty post-flush process must append nothing"
+            );
+        }
     }
 
     #[test]
@@ -694,11 +902,15 @@ mod tests {
             &[100],
             &[0, 1, 5, 0, 13, 64, 2, 0, 128, 3, 7],
         ];
-        // Includes 44101 -> 16000, which routes to the general engine.
+        // Includes 44101 -> 16000, which routes to the general engine, and the
+        // upsampling pairs 16000 -> 48000 (exact) and 16000 -> 44101 (general),
+        // which pin the multiple-outputs-per-input branch across seams.
         for &(in_rate, out_rate) in &[
             (48000u32, 16000u32),
             (44100u32, 16000u32),
             (44101u32, 16000u32),
+            (16000u32, 48000u32),
+            (16000u32, 44101u32),
         ] {
             let input = signal(6000);
             let single = collect_single(in_rate, out_rate, &input);
@@ -965,27 +1177,91 @@ mod tests {
 
     #[test]
     fn general_chunk_seam_bit_invariance() {
-        // 44101 -> 16000 routes to the general engine.
-        let r = PolyphaseResampler::new(44101, 16000).unwrap();
-        assert_eq!(r.engine_kind(), EngineKind::General);
-
+        // 44101 -> 16000 (downsampling) and 16000 -> 44101 (upsampling, more
+        // than one output per input) both route to the general engine.
         let strategies: &[&[usize]] =
             &[&[1], &[2], &[3], &[7], &[13], &[64], &[0, 1, 5, 13, 0, 97]];
-        let input = signal(6000);
-        let single = collect_single(44101, 16000, &input);
-        for sizes in strategies {
-            let chunked = collect_chunked(44101, 16000, &input, sizes);
-            assert_bit_identical(
-                &single,
-                &chunked,
-                &format!("general 44101->16000 {sizes:?}"),
+        for &(in_rate, out_rate) in &[(44101u32, 16000u32), (16000u32, 44101u32)] {
+            let r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            assert_eq!(r.engine_kind(), EngineKind::General);
+
+            let input = signal(6000);
+            let single = collect_single(in_rate, out_rate, &input);
+            for sizes in strategies {
+                let chunked = collect_chunked(in_rate, out_rate, &input, sizes);
+                assert_bit_identical(
+                    &single,
+                    &chunked,
+                    &format!("general {in_rate}->{out_rate} {sizes:?}"),
+                );
+            }
+            println!(
+                "general chunk-seam {in_rate}->{out_rate}: {} outputs, bit-identical across {} chunkings",
+                single.len(),
+                strategies.len()
             );
         }
-        println!(
-            "general chunk-seam 44101->16000: {} outputs, bit-identical across {} chunkings",
-            single.len(),
-            strategies.len()
+    }
+
+    #[test]
+    fn engine_selection_boundary_at_max_exact_phases() {
+        // 1023 -> 1024 is coprime, so L = 1024 = MAX_EXACT_PHASES: the largest
+        // reduced phase count the exact engine accepts.
+        let r = PolyphaseResampler::new(1023, 1024).unwrap();
+        assert_eq!(r.engine_kind(), EngineKind::Exact);
+        assert_eq!(r.as_exact().l, MAX_EXACT_PHASES);
+
+        // 1024 -> 1025 is coprime, so L = 1025, one past the cap: general.
+        let r = PolyphaseResampler::new(1024, 1025).unwrap();
+        assert_eq!(r.engine_kind(), EngineKind::General);
+    }
+
+    #[test]
+    fn debug_reports_rates_engine_and_latency() {
+        let r = PolyphaseResampler::new(48000, 16000).unwrap();
+        let s = format!("{r:?}");
+        assert!(s.contains("PolyphaseResampler"), "debug output: {s}");
+        assert!(s.contains("48000"), "debug output: {s}");
+        assert!(s.contains("16000"), "debug output: {s}");
+        assert!(s.contains("\"exact\""), "debug output: {s}");
+        assert!(s.contains("latency_samples: 106"), "debug output: {s}");
+
+        let id = PolyphaseResampler::new(16000, 16000).unwrap();
+        let s = format!("{id:?}");
+        assert!(s.contains("\"identity\""), "debug output: {s}");
+
+        let g = PolyphaseResampler::new(44101, 16000).unwrap();
+        let s = format!("{g:?}");
+        assert!(s.contains("\"general\""), "debug output: {s}");
+    }
+
+    #[test]
+    fn general_latency_saturates_instead_of_wrapping() {
+        // 1 -> 4_000_000_000 constructs (the tap cap bounds N, not the ratio;
+        // N here is about 108k taps) but its true group delay is about 4.2e11
+        // output samples, past a 32-bit usize. The reported latency must be
+        // the saturating conversion of the exact u64 value on every target:
+        // on 64-bit that is the exact value, on 32-bit it is usize::MAX, and a
+        // wrapping conversion would match neither.
+        let (in_rate, out_rate) = (1u32, 4_000_000_000u32);
+        let r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+        assert_eq!(r.engine_kind(), EngineKind::General);
+
+        let n = kernel::general_prototype_len(
+            in_rate,
+            out_rate,
+            GENERAL_PHASES,
+            kernel::DESIGN_STOPBAND_DB,
         );
+        let num = (n - 1) * u64::from(out_rate);
+        let den = 2 * GENERAL_PHASES as u64 * u64::from(in_rate);
+        let true_latency = (num + den / 2) / den;
+        assert!(
+            true_latency > u64::from(u32::MAX),
+            "pair must exercise the past-32-bit latency range (got {true_latency})"
+        );
+        let expected = usize::try_from(true_latency).unwrap_or(usize::MAX);
+        assert_eq!(r.latency_samples(), expected);
     }
 
     #[test]

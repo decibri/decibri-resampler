@@ -23,6 +23,9 @@ jobs:
         with:
           shared-key: "rust"
       - run: cargo clippy --all-targets -- -D warnings
+      # The tracing feature is off by default, so the gated emit sites are
+      # linted explicitly or they would never be compiled in CI.
+      - run: cargo clippy --all-targets --features tracing -- -D warnings
       - run: cargo fmt --all -- --check
 
   test:
@@ -32,13 +35,11 @@ jobs:
       fail-fast: false
       # The golden-vector tests assert BIT-EXACT cross-platform output with NO
       # tolerance: for the same input, every cell must produce byte-identical
-      # samples. This is unlike decibri's ORT golden anchors, which carry a 1e-4
-      # tolerance sized for cross-platform ONNX Runtime CPU-kernel drift. There
-      # is no ORT and no platform-dependent transcendental here, so running the
-      # same golden vectors across all four targets (x86-64 and aarch64, three
-      # operating systems) is what actually proves the "deterministic by
-      # construction" property the README states. No tolerance is relaxed on any
-      # platform, on any cell.
+      # samples. There is no platform-dependent transcendental in the
+      # coefficient path, so running the same golden vectors across all four
+      # targets (x86-64 and aarch64, three operating systems) is what actually
+      # proves the "deterministic by construction" property the README states.
+      # No tolerance is relaxed on any platform, on any cell.
       matrix:
         os: [ubuntu-latest, macos-14, windows-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
@@ -52,6 +53,26 @@ jobs:
       # `cargo test --all-targets` does not run doctests, so the README usage
       # example is exercised separately here.
       - run: cargo test --doc
+
+  test-32bit:
+    name: Test (i686, 32-bit)
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # A 32-bit cell: usize is 32 bits here, so length arithmetic that would
+      # wrap on a 32-bit target fails in this cell instead of passing invisibly
+      # on the four 64-bit cells. The i686 binaries run natively on the x86-64
+      # host; gcc-multilib provides the 32-bit link support.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-i686"
+      - run: cargo test --all-targets --target i686-unknown-linux-gnu
+      - run: cargo test --doc --target i686-unknown-linux-gnu
 
   msrv:
     name: MSRV (1.88)

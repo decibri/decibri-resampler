@@ -25,7 +25,7 @@ A streaming, anti-aliased sample-rate resampler for mono `f32` audio.
 - Identity bypass at equal input and output rates: byte-identical passthrough with zero added latency.
 - No per-call heap allocation in steady state.
 - Exact handling of common integer-Hz conversions, with an arbitrary-ratio path for other rates.
-- Emits `tracing` diagnostics at construction, flush, and reset; attach a `tracing` subscriber to capture them.
+- Optional `tracing` diagnostics at construction, flush, and reset, behind the off-by-default `tracing` feature; without the feature the crate has no dependency on `tracing` and the emit sites compile to nothing.
 
 ## Usage
 
@@ -51,12 +51,14 @@ assert!(!output.is_empty());
 
 The crate's public surface is the `Resampler` trait, implemented by `PolyphaseResampler`. Input and output are a single mono `f32` channel; channel handling and sample-format conversion are out of scope.
 
-- `PolyphaseResampler::new(in_rate, out_rate)` constructs a resampler for a fixed input and output rate pair, returning `ResamplerError` if either rate is zero.
+- `PolyphaseResampler::new(in_rate, out_rate)` constructs a resampler for a fixed input and output rate pair. It returns `ResamplerError::ZeroSampleRate` if either rate is zero, and `ResamplerError::RatePairUnsupported` if the pair would require an anti-aliasing filter beyond the supported maximum length (reachable only for pathological integer rates, never for real audio rates).
 - `process(&[f32], &mut Vec<f32>)` consumes an input chunk of any length and appends the resampled output, which is variable in length and may be empty for a small input.
 - `flush(&mut Vec<f32>)` drains the group-delay tail into the output buffer at end of stream.
 - `latency_samples() -> usize` reports the constant algorithmic latency in output samples.
 - `is_identity() -> bool` is true when the input and output rates are equal.
 - `reset()` clears all streaming state, keeping the configured rates.
+
+The streaming lifecycle: feed `process` for the life of a stream, call `flush` at end of stream, and call `reset` to reuse the instance for a new stream. `flush` is idempotent (a repeated `flush` appends nothing) and appends nothing when no samples were processed. After a `flush`, a subsequent `process` begins a new stream, exactly as if `reset` had been called first.
 
 ## License
 
