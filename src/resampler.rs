@@ -35,15 +35,18 @@
 /// to the buffer and do not clear or reallocate it, so a caller that reuses one
 /// buffer across calls performs no per-call allocation in steady state.
 ///
-/// # End of stream: flush once, then reset to reuse
+/// # End of stream: flush, then the next stream
 ///
-/// At end of stream, call [`flush`](Resampler::flush) once to drain the samples
+/// At end of stream, call [`flush`](Resampler::flush) to drain the samples
 /// still held in the filter's group-delay tail and any partial-frame carry, so
 /// the final audio is not dropped; those samples are appended to the caller's
-/// buffer. After flushing, the instance must be [`reset`](Resampler::reset)
-/// before it is fed more input. Calling [`process`](Resampler::process) after
-/// `flush` without an intervening `reset` continues from the drained state and
-/// is not the intended use.
+/// buffer. `flush` is idempotent: a repeated `flush` with no intervening input
+/// appends nothing, and a `flush` on an instance that has processed no samples
+/// since construction or the last [`reset`](Resampler::reset) also appends
+/// nothing. After a `flush`, a subsequent [`process`](Resampler::process)
+/// begins a new stream, exactly as if `reset` had been called first; the
+/// drained state never carries into later output. Calling `reset` explicitly
+/// makes the restart visible at the call site and is the clearer form.
 ///
 /// # Identity bypass
 ///
@@ -72,23 +75,31 @@ pub trait Resampler: Send {
     /// `output` is appended to, never cleared, and the caller owns it.
     ///
     /// Non-finite input samples (`NaN`, infinities) propagate through the filter
-    /// to the output and are not detected or altered, so sanitizing input is the
-    /// caller's responsibility.
+    /// to the output and are not detected or altered. One non-finite sample
+    /// affects the output for the duration of the filter history: every output
+    /// whose tap window overlaps it, spanning the filter's full tap length
+    /// (about twice the reported [`latency_samples`](Resampler::latency_samples)).
+    /// Sanitizing input is the caller's responsibility.
     fn process(&mut self, input: &[f32], output: &mut Vec<f32>);
 
     /// Drains the end-of-stream tail into `output`.
     ///
     /// Appends the samples still held in the filter's group-delay tail and any
-    /// partial-frame carry, so the final audio is not dropped. Call once at end
-    /// of stream; after it, call [`reset`](Resampler::reset) before feeding more
-    /// input. For an identity bypass this appends nothing.
+    /// partial-frame carry, so the final audio is not dropped. Call it at end
+    /// of stream. It is idempotent, appends nothing when no samples were
+    /// processed, and a later [`process`](Resampler::process) begins a new
+    /// stream (see the [trait](Resampler) contract). For an identity bypass it
+    /// appends nothing.
     fn flush(&mut self, output: &mut Vec<f32>);
 
     /// Returns the constant algorithmic latency, in output samples.
     ///
     /// This is the anti-alias filter's group delay expressed at the output rate.
     /// It is constant for the instance and is `0` for an identity bypass.
-    /// Callers use it to account for the delay the resampler introduces.
+    /// Callers use it to account for the delay the resampler introduces. For a
+    /// pathological rate pair whose group delay exceeds the target's `usize`
+    /// range (reachable only far outside real audio rates), the reported value
+    /// saturates at `usize::MAX` rather than wrapping.
     fn latency_samples(&self) -> usize;
 
     /// Returns `true` when the input and output rates are equal.

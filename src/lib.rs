@@ -1,10 +1,9 @@
 #![doc = include_str!("../README.md")]
 
-pub mod error;
-pub mod resampler;
-
+mod error;
 mod kernel;
 mod polyphase;
+mod resampler;
 mod special;
 
 pub use error::ResamplerError;

@@ -7,8 +7,6 @@
 //! with a fixed operation order and no fused multiply-add, so a given input
 //! produces the same bits on every platform.
 
-#![allow(dead_code)]
-
 use std::f64::consts::PI;
 
 /// Modified Bessel function of the first kind, order zero.

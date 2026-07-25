@@ -21,3 +21,36 @@ pub enum ResamplerError {
     #[error("the requested rate pair requires a filter larger than the supported maximum")]
     RatePairUnsupported { in_rate: u32, out_rate: u32 },
 }
+
+impl ResamplerError {
+    /// The `(in_rate, out_rate)` pair the error carries, when the variant has
+    /// one.
+    ///
+    /// Lets a caller matching with a `_ =>` catch-all (as `#[non_exhaustive]`
+    /// requires) report the offending rates without destructuring each
+    /// rate-carrying variant, including ones added later.
+    pub fn rates(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::RatePairUnsupported { in_rate, out_rate } => Some((*in_rate, *out_rate)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rates_accessor_reports_the_carried_pair() {
+        assert_eq!(ResamplerError::ZeroSampleRate.rates(), None);
+        assert_eq!(
+            ResamplerError::RatePairUnsupported {
+                in_rate: 4_000_000_001,
+                out_rate: 16_000,
+            }
+            .rates(),
+            Some((4_000_000_001, 16_000))
+        );
+    }
+}
