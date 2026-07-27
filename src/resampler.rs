@@ -1,5 +1,7 @@
 //! The streaming [`Resampler`] trait, this crate's public seam.
 
+use crate::ResamplerError;
+
 /// A streaming, stateful sample-rate resampler for mono `f32` audio.
 ///
 /// An implementation converts a continuous stream of mono `f32` samples from a
@@ -11,9 +13,11 @@
 /// An implementation is constructed for a single `(input_rate, output_rate)`
 /// pair plus any quality parameter. The rate pair is fixed for the lifetime of
 /// the instance; a different rate pair requires a new instance. Construction
-/// validates the rates and is the only fallible operation (it returns
-/// [`ResamplerError`](crate::ResamplerError) when a rate is invalid); once an
-/// instance exists, every method on this trait is infallible.
+/// validates the rates and returns [`ResamplerError`] when a rate is invalid.
+/// Once an instance exists, the one fallible operation is
+/// [`process`](Resampler::process), which is rejected when it is called after
+/// a [`flush`](Resampler::flush) with no intervening
+/// [`reset`](Resampler::reset); every other method is infallible.
 ///
 /// # The streaming carry
 ///
@@ -35,7 +39,7 @@
 /// to the buffer and do not clear or reallocate it, so a caller that reuses one
 /// buffer across calls performs no per-call allocation in steady state.
 ///
-/// # End of stream: flush, then the next stream
+/// # End of stream: flush, then reset
 ///
 /// At end of stream, call [`flush`](Resampler::flush) to drain the samples
 /// still held in the filter's group-delay tail and any partial-frame carry, so
@@ -43,10 +47,23 @@
 /// buffer. `flush` is idempotent: a repeated `flush` with no intervening input
 /// appends nothing, and a `flush` on an instance that has processed no samples
 /// since construction or the last [`reset`](Resampler::reset) also appends
-/// nothing. After a `flush`, a subsequent [`process`](Resampler::process)
-/// begins a new stream, exactly as if `reset` had been called first; the
-/// drained state never carries into later output. Calling `reset` explicitly
-/// makes the restart visible at the call site and is the clearer form.
+/// nothing.
+///
+/// A `flush` states that the stream is over. A subsequent
+/// [`process`](Resampler::process) call contradicts that statement, so it is
+/// rejected with [`ResamplerError::ProcessAfterFlush`]: the call consumes no
+/// input, appends nothing, and changes no state, and the instance stays
+/// flushed. This holds for an empty `input` too, since invoking `process` is
+/// itself the assertion that the stream continues. The instance is not
+/// poisoned: `reset` clears the condition and starts the next stream on the
+/// same instance.
+///
+/// The asymmetry with repeated `flush` is deliberate. Flushing again restates
+/// that the stream has ended, which is redundant but not contradictory, so it
+/// stays silent; processing after a flush states two contradictory things
+/// about the stream, and the contradiction is reported rather than resolved
+/// silently. This lifecycle applies uniformly to every implementation path,
+/// including the identity bypass.
 ///
 /// # Identity bypass
 ///
@@ -80,16 +97,26 @@ pub trait Resampler: Send {
     /// whose tap window overlaps it, spanning the filter's full tap length
     /// (about twice the reported [`latency_samples`](Resampler::latency_samples)).
     /// Sanitizing input is the caller's responsibility.
-    fn process(&mut self, input: &[f32], output: &mut Vec<f32>);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResamplerError::ProcessAfterFlush`] when called after
+    /// [`flush`](Resampler::flush) with no intervening
+    /// [`reset`](Resampler::reset), including when `input` is empty. The
+    /// rejected call consumes no input, appends nothing to `output`, and
+    /// changes no state; `reset` clears the condition (see the
+    /// [trait](Resampler) contract).
+    fn process(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<(), ResamplerError>;
 
     /// Drains the end-of-stream tail into `output`.
     ///
     /// Appends the samples still held in the filter's group-delay tail and any
     /// partial-frame carry, so the final audio is not dropped. Call it at end
-    /// of stream. It is idempotent, appends nothing when no samples were
-    /// processed, and a later [`process`](Resampler::process) begins a new
-    /// stream (see the [trait](Resampler) contract). For an identity bypass it
-    /// appends nothing.
+    /// of stream. It is idempotent and appends nothing when no samples were
+    /// processed. After a flush, a [`process`](Resampler::process) call is
+    /// rejected until [`reset`](Resampler::reset) is called (see the
+    /// [trait](Resampler) contract). For an identity bypass it appends
+    /// nothing.
     fn flush(&mut self, output: &mut Vec<f32>);
 
     /// Returns the constant algorithmic latency, in output samples.

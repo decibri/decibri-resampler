@@ -5,9 +5,9 @@
 //! Usage: bench <in_rate> <out_rate> [seconds=60] [iters=10]
 //!
 //! Two warmup iterations run first and are discarded. Each iteration is a full
-//! fresh stream (flush ends it; the next process auto-resets). The output Vec
-//! is pre-sized and cleared between iterations so allocation is out of the
-//! measurement.
+//! fresh stream: flush ends it and an explicit reset starts the next. The
+//! output Vec is pre-sized and cleared between iterations so allocation is out
+//! of the measurement.
 
 use decibri_resampler::{PolyphaseResampler, Resampler};
 use std::hint::black_box;
@@ -54,9 +54,10 @@ fn main() {
         out.clear();
         let t0 = Instant::now();
         for chunk in input.chunks(480) {
-            r.process(chunk, &mut out);
+            r.process(chunk, &mut out).unwrap();
         }
         r.flush(&mut out);
+        r.reset();
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
         black_box(&out);
         outputs = out.len();
