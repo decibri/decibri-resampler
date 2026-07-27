@@ -94,12 +94,28 @@ pub(crate) fn general_prototype_len(
 /// evaluation order is fixed (per-tap sinc times window, then a single
 /// ascending normalization sum) and uses only the deterministic special
 /// functions, so coefficients are reproducible bit-for-bit across platforms.
+///
+/// The filter is linear-phase symmetric, and the symmetry is exact at the bit
+/// level: mirrored indices have exactly negated integer offsets, [`special::sin`]
+/// is exactly odd for every nonzero result, IEEE multiply and divide are
+/// sign-exact, and the window argument squares the offset sign away. Each
+/// coefficient is therefore evaluated once for the first half and mirrored,
+/// halving construction work without changing any coefficient bit; the
+/// normalization still sums the complete array in ascending order.
+///
+/// The one asymmetry is the sign of an exactly zero coefficient: at a sinc
+/// zero (some rational pairs land taps exactly on the reduction grid) the
+/// argument reduction cancels exactly and the sine is `+0.0` for both signs
+/// of the argument, so the quotient carries the denominator's sign, `-0.0`
+/// on the negative-offset half and `+0.0` on the positive. The mirror flips
+/// the sign of a zero coefficient to reproduce full evaluation bit-for-bit.
 fn windowed_sinc(n: usize, wc: f64, beta: f64) -> Vec<f64> {
+    debug_assert!(!n.is_multiple_of(2), "prototype length must be odd");
     let center = (n - 1) / 2; // integer (N is odd here)
     let i0_beta = special::i0(beta);
 
     let mut coeffs = vec![0.0_f64; n];
-    for (i, coeff) in coeffs.iter_mut().enumerate() {
+    for i in 0..=center {
         let offset = i as i64 - center as i64;
         // Ideal lowpass impulse response (sinc).
         let ideal = if offset == 0 {
@@ -112,7 +128,9 @@ fn windowed_sinc(n: usize, wc: f64, beta: f64) -> Vec<f64> {
         let t = (i as f64 - center as f64) / center as f64;
         let arg = beta * (1.0 - t * t).max(0.0).sqrt();
         let window = special::i0(arg) / i0_beta;
-        *coeff = ideal * window;
+        let c = ideal * window;
+        coeffs[i] = c;
+        coeffs[n - 1 - i] = if c == 0.0 { -c } else { c };
     }
 
     // Normalize to unity DC gain, summed in a fixed order.
@@ -446,6 +464,150 @@ mod tests {
         assert_eq!(a.coeffs.len(), b.coeffs.len());
         for (x, y) in a.coeffs.iter().zip(&b.coeffs) {
             assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    // Full-evaluation reference for windowed_sinc: every index computed
+    // directly from its own offset, no mirroring. The shipped builder
+    // evaluates the first half and mirrors the rest; the two must agree
+    // bit-for-bit, which is what makes the half evaluation legitimate.
+    fn windowed_sinc_full(n: usize, wc: f64, beta: f64) -> Vec<f64> {
+        let center = (n - 1) / 2;
+        let i0_beta = special::i0(beta);
+
+        let mut coeffs = vec![0.0_f64; n];
+        for (i, coeff) in coeffs.iter_mut().enumerate() {
+            let offset = i as i64 - center as i64;
+            let ideal = if offset == 0 {
+                wc / PI
+            } else {
+                let off = offset as f64;
+                special::sin(wc * off) / (PI * off)
+            };
+            let t = (i as f64 - center as f64) / center as f64;
+            let arg = beta * (1.0 - t * t).max(0.0).sqrt();
+            let window = special::i0(arg) / i0_beta;
+            *coeff = ideal * window;
+        }
+
+        let mut sum = 0.0_f64;
+        for &c in &coeffs {
+            sum += c;
+        }
+        let inv = 1.0 / sum;
+        for c in &mut coeffs {
+            *c *= inv;
+        }
+
+        coeffs
+    }
+
+    #[test]
+    fn mirrored_evaluation_matches_full_evaluation() {
+        let beta = 0.1102 * (DESIGN_STOPBAND_DB - 8.7);
+
+        // Exact-engine prototypes: minimal (L = 1, M = 3), large (L = 160,
+        // M = 441), and the upsampling geometry (L = 3, M = 1), whose
+        // parameters coincide with 48000 -> 16000 today but are pinned in
+        // their own right so a future geometry change cannot silently drop
+        // the coverage.
+        for (in_rate, out_rate, m) in [
+            (48000u32, 16000u32, 3u32),
+            (44100, 16000, 441),
+            (16000, 48000, 1),
+        ] {
+            let proto = build_prototype(in_rate, out_rate, m, DESIGN_STOPBAND_DB);
+            let fs_op = f64::from(m) * f64::from(out_rate);
+            let control = f64::from(in_rate.min(out_rate));
+            let cutoff = 0.4875 * control;
+            let wc = 2.0 * PI * cutoff / fs_op;
+            let reference = windowed_sinc_full(proto.num_taps, wc, beta);
+            assert_eq!(proto.coeffs.len(), reference.len());
+            for (i, (a, b)) in proto.coeffs.iter().zip(&reference).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "coefficient {i} differs for {in_rate} -> {out_rate}"
+                );
+            }
+        }
+
+        // Oversampled prototypes (the arbitrary-ratio path), 512 phases, both
+        // directions. 16000 -> 44101 carries grid-aligned sinc-zero candidate
+        // taps, the value class of the signed-zero defect, and is pinned by
+        // nothing else.
+        for (in_rate, out_rate) in [(44101u32, 16000u32), (16000, 44101)] {
+            let (coeffs, n) =
+                build_oversampled_prototype(in_rate, out_rate, 512, DESIGN_STOPBAND_DB);
+            let fs_op = 512.0 * f64::from(in_rate);
+            let control = f64::from(in_rate.min(out_rate));
+            let cutoff = 0.4875 * control;
+            let wc = 2.0 * PI * cutoff / fs_op;
+            let reference = windowed_sinc_full(n, wc, beta);
+            assert_eq!(coeffs.len(), reference.len());
+            for (i, (a, b)) in coeffs.iter().zip(&reference).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "coefficient {i} differs for {in_rate} -> {out_rate}"
+                );
+            }
+        }
+    }
+
+    // FNV-1a over the f64 bit patterns, little-endian, in index order.
+    fn fnv1a_f64(values: &[f64]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for v in values {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn prototype_hashes_are_pinned() {
+        // The mirrored-evaluation test above is differential within one
+        // build: a change to the shared special functions or the shared
+        // builder moves both sides identically and stays green. These stored
+        // hashes pin the actual coefficient bits, so cross-version and
+        // cross-platform drift is visible to `cargo test` on every CI
+        // platform. The pins were generated from prototypes verified
+        // byte-identical to published 0.3.0 by this release's cross-build
+        // coefficient compare.
+        let exact: &[(u32, u32, u32, usize, u64)] = &[
+            // (in_rate, out_rate, m, num_taps, fnv1a of coefficient bytes)
+            (48_000, 16_000, 3, 637, 0x5a4c_c495_c54a_41e7),
+            (44_100, 16_000, 441, 93_493, 0xad68_efcb_26d3_9acc),
+            (22_050, 16_000, 441, 93_493, 0xad68_efcb_26d3_9acc),
+            (11_025, 16_000, 441, 135_829, 0x4457_3044_5a02_39df),
+            (16_000, 48_000, 1, 637, 0x5a4c_c495_c54a_41e7),
+        ];
+        for &(in_rate, out_rate, m, taps, pin) in exact {
+            let proto = build_prototype(in_rate, out_rate, m, DESIGN_STOPBAND_DB);
+            assert_eq!(proto.num_taps, taps, "{in_rate}->{out_rate} length");
+            let h = fnv1a_f64(&proto.coeffs);
+            assert_eq!(
+                h, pin,
+                "{in_rate}->{out_rate} prototype hash {h:#018x} differs from the pin"
+            );
+        }
+
+        let general: &[(u32, u32, usize, u64)] = &[
+            (44_101, 16_000, 299_017, 0xbcf4_cd24_6931_6dd5),
+            (16_000, 44_101, 108_485, 0x2050_923e_6307_1bb0),
+        ];
+        for &(in_rate, out_rate, taps, pin) in general {
+            let (coeffs, n) =
+                build_oversampled_prototype(in_rate, out_rate, 512, DESIGN_STOPBAND_DB);
+            assert_eq!(n, taps, "{in_rate}->{out_rate} length");
+            let h = fnv1a_f64(&coeffs);
+            assert_eq!(
+                h, pin,
+                "{in_rate}->{out_rate} prototype hash {h:#018x} differs from the pin"
+            );
         }
     }
 }
