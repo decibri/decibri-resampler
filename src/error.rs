@@ -20,6 +20,16 @@ pub enum ResamplerError {
     /// Display string, so the message text stays stable.
     #[error("the requested rate pair requires a filter larger than the supported maximum")]
     RatePairUnsupported { in_rate: u32, out_rate: u32 },
+
+    /// A [`process`](crate::Resampler::process) call arrived after a
+    /// [`flush`](crate::Resampler::flush) with no intervening
+    /// [`reset`](crate::Resampler::reset).
+    ///
+    /// The call is rejected whole: no input is consumed, nothing is appended
+    /// to the output buffer, and no internal state changes. The instance
+    /// remains usable; calling `reset` starts the next stream.
+    #[error("process after flush requires a reset")]
+    ProcessAfterFlush,
 }
 
 impl ResamplerError {
@@ -44,6 +54,7 @@ mod tests {
     #[test]
     fn rates_accessor_reports_the_carried_pair() {
         assert_eq!(ResamplerError::ZeroSampleRate.rates(), None);
+        assert_eq!(ResamplerError::ProcessAfterFlush.rates(), None);
         assert_eq!(
             ResamplerError::RatePairUnsupported {
                 in_rate: 4_000_000_001,
@@ -51,6 +62,16 @@ mod tests {
             }
             .rates(),
             Some((4_000_000_001, 16_000))
+        );
+    }
+
+    #[test]
+    fn display_strings_are_fixed() {
+        // The Display text is part of the observable surface consumers may
+        // log; it is fixed per variant and carries no formatted values.
+        assert_eq!(
+            ResamplerError::ProcessAfterFlush.to_string(),
+            "process after flush requires a reset"
         );
     }
 }

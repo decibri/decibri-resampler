@@ -4,6 +4,30 @@ Notable changes to `decibri-resampler`, by published version. The crate follows
 semantic versioning; in the `0.x` range, minor versions may contain breaking
 changes and patch versions do not.
 
+## 0.4.0 (2026-07-27)
+
+Breaking: `process` became fallible, and a `process` call after a `flush` with
+no intervening `reset` is rejected instead of silently beginning a new stream.
+Output is bit-identical to 0.3.1 for every valid call sequence.
+
+- Breaking: `Resampler::process` returns `Result<(), ResamplerError>`. Every
+  call site and every external implementor of the trait must handle the
+  result.
+- Added `ResamplerError::ProcessAfterFlush`, returned by `process` when it is
+  called on a flushed instance, in release builds as well as debug. The
+  rejected call consumes no input, appends nothing to the output buffer, and
+  changes no internal state; the instance stays flushed, remains usable, and
+  `reset` starts the next stream. A `process` call with empty input on a
+  flushed instance is rejected the same way, since invoking `process` is
+  itself the claim that the stream continues. The guard applies uniformly to
+  all engine paths, the identity bypass included.
+- `flush` is unchanged: a repeated `flush` stays idempotent and silent, and a
+  `flush` with no preceding input still appends nothing. The asymmetry is
+  documented in the `Resampler` trait: a repeated `flush` restates that the
+  stream has ended, while a `process` after `flush` contradicts it.
+- `Debug` for `PolyphaseResampler` additionally reports the stream state
+  (`fresh`, `active`, or `flushed`).
+
 ## 0.3.1 (2026-07-27)
 
 Internal restructuring, faster construction, and faster steady-state

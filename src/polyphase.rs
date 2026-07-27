@@ -359,9 +359,11 @@ enum Engine {
 /// on the first non-empty [`process`](Resampler::process). A
 /// [`flush`](Resampler::flush) drains the tail only from `Active` and always
 /// lands in `Flushed`, so a flush with no preceding input appends nothing and
-/// a repeated flush is idempotent. A `process` in `Flushed` first resets the
-/// engine and starts a new stream, so the drained state can never leak into
-/// later output.
+/// a repeated flush is idempotent. A `process` in `Flushed` is rejected with
+/// [`ResamplerError::ProcessAfterFlush`] before it touches the engine, so the
+/// drained state can never leak into later output and the mis-sequenced call
+/// is reported instead of silently starting a new stream. Only
+/// [`reset`](Resampler::reset) leaves `Flushed`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamState {
     Fresh,
@@ -379,7 +381,7 @@ enum StreamState {
 ///
 /// let mut resampler = PolyphaseResampler::new(48_000, 16_000).unwrap();
 /// let mut output = Vec::new();
-/// resampler.process(&[0.0_f32; 480], &mut output);
+/// resampler.process(&[0.0_f32; 480], &mut output).unwrap();
 /// resampler.flush(&mut output);
 /// assert!(!output.is_empty());
 /// ```
@@ -397,6 +399,7 @@ impl std::fmt::Debug for PolyphaseResampler {
             .field("out_rate", &self.out_rate)
             .field("engine", &self.engine_path())
             .field("latency_samples", &self.latency_samples())
+            .field("stream", &self.stream_label())
             .finish_non_exhaustive()
     }
 }
@@ -499,6 +502,17 @@ impl PolyphaseResampler {
         }
     }
 
+    /// Stream-state label for diagnostics: `"fresh"`, `"active"`, or
+    /// `"flushed"`. The state governs whether `process` is accepted, so it is
+    /// observable behaviour and `Debug` reports it.
+    fn stream_label(&self) -> &'static str {
+        match self.state {
+            StreamState::Fresh => "fresh",
+            StreamState::Active => "active",
+            StreamState::Flushed => "flushed",
+        }
+    }
+
     #[cfg(test)]
     fn new_forced_general(in_rate: u32, out_rate: u32) -> Self {
         Self {
@@ -544,12 +558,17 @@ enum EngineKind {
 }
 
 impl Resampler for PolyphaseResampler {
-    fn process(&mut self, input: &[f32], output: &mut Vec<f32>) {
-        // A flushed instance starts a new stream: reset first, so processing
-        // can never continue from the drained state. This holds in release
-        // builds, not only under debug assertions.
+    fn process(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<(), ResamplerError> {
+        // A flush ended the stream, so a process call contradicts it and is
+        // rejected whole before touching the engine: no input consumed,
+        // nothing appended, no state changed. The guard is ordinary release
+        // code, not a debug assertion, and it fires for empty input too,
+        // since invoking process is itself the claim the stream continues.
+        // Deliberately no tracing emit here: the instance stays Flushed, so a
+        // caller ignoring the Result in a loop would emit unbounded identical
+        // warnings; the must-use Result is the signal.
         if self.state == StreamState::Flushed {
-            self.reset();
+            return Err(ResamplerError::ProcessAfterFlush);
         }
         if !input.is_empty() {
             self.state = StreamState::Active;
@@ -559,6 +578,7 @@ impl Resampler for PolyphaseResampler {
             Engine::Exact(e) => e.process(input, output),
             Engine::General(e) => e.process(input, output),
         }
+        Ok(())
     }
 
     fn flush(&mut self, output: &mut Vec<f32>) {
@@ -645,7 +665,7 @@ mod tests {
     fn collect_single(in_rate: u32, out_rate: u32, input: &[f32]) -> Vec<f32> {
         let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
         let mut out = Vec::new();
-        r.process(input, &mut out);
+        r.process(input, &mut out).unwrap();
         r.flush(&mut out);
         out
     }
@@ -659,11 +679,11 @@ mod tests {
             let size = sizes[s % sizes.len()];
             s += 1;
             if size == 0 {
-                r.process(&[], &mut out);
+                r.process(&[], &mut out).unwrap();
                 continue;
             }
             let end = (i + size).min(input.len());
-            r.process(&input[i..end], &mut out);
+            r.process(&input[i..end], &mut out).unwrap();
             i = end;
         }
         r.flush(&mut out);
@@ -773,38 +793,101 @@ mod tests {
         let input = signal(500);
         let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
         let mut a = Vec::new();
-        r.process(&input, &mut a);
+        r.process(&input, &mut a).unwrap();
         r.flush(&mut a);
         r.reset();
         let mut b = Vec::new();
-        r.process(&input, &mut b);
+        r.process(&input, &mut b).unwrap();
         r.flush(&mut b);
         assert!(!b.is_empty());
     }
 
     #[test]
-    fn process_after_flush_without_reset_starts_a_new_stream() {
-        // Without an intervening reset, a process after flush must behave
-        // exactly like reset-then-process (a fresh stream), never continue
-        // from the drained state on a shifted decimation grid. Cover both a
-        // downsampling (M > 1) exact pair and the general engine.
+    fn process_after_flush_is_rejected_until_reset() {
+        // The guard is uniform across all three engines, identity included: a
+        // consumer must get the same contract at every rate pair. This test
+        // must pass under cargo test --release (CI runs it there): a
+        // debug-assertion implementation of the guard would abort this test
+        // in debug builds and let the calls succeed in release builds, so
+        // only the release run proves the error consumers actually get.
         let input = signal(1500);
-        for &(in_rate, out_rate) in &[(48000u32, 16000u32), (44101u32, 16000u32)] {
-            let fresh = collect_single(in_rate, out_rate, &input);
+        for &(in_rate, out_rate) in &[
+            (48000u32, 16000u32), // exact
+            (44101u32, 16000u32), // general
+            (16000u32, 16000u32), // identity
+        ] {
             let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
-            let mut a = Vec::new();
-            r.process(&input, &mut a);
-            r.flush(&mut a);
+            let mut out = Vec::new();
+            r.process(&input, &mut out).unwrap();
+            r.flush(&mut out);
+            let flushed_len = out.len();
+
+            // Rejected whole, for non-empty and empty input alike: nothing
+            // is appended and the instance stays flushed.
+            assert!(
+                matches!(
+                    r.process(&input, &mut out),
+                    Err(ResamplerError::ProcessAfterFlush)
+                ),
+                "{in_rate}->{out_rate}: process after flush must be rejected"
+            );
+            assert!(
+                matches!(
+                    r.process(&[], &mut out),
+                    Err(ResamplerError::ProcessAfterFlush)
+                ),
+                "{in_rate}->{out_rate}: empty process after flush must be rejected"
+            );
+            assert_eq!(
+                out.len(),
+                flushed_len,
+                "{in_rate}->{out_rate}: rejected calls must append nothing"
+            );
+            let s = format!("{r:?}");
+            assert!(
+                s.contains("stream: \"flushed\""),
+                "{in_rate}->{out_rate}: instance must stay flushed, debug: {s}"
+            );
+
+            // Not poisoned: flush stays idempotent and silent after the
+            // rejections.
+            r.flush(&mut out);
+            assert_eq!(
+                out.len(),
+                flushed_len,
+                "{in_rate}->{out_rate}: flush after a rejection must append nothing"
+            );
+
+            // reset clears the condition, and the next stream matches a
+            // fresh instance bit-for-bit, which also proves the rejected
+            // calls fed nothing into the filter state.
+            r.reset();
             let mut b = Vec::new();
-            r.process(&input, &mut b);
+            r.process(&input, &mut b).unwrap();
             r.flush(&mut b);
-            assert_bit_identical(&a, &fresh, &format!("{in_rate}->{out_rate} first stream"));
+            let fresh = collect_single(in_rate, out_rate, &input);
             assert_bit_identical(
                 &b,
                 &fresh,
-                &format!("{in_rate}->{out_rate} process after flush without reset"),
+                &format!("{in_rate}->{out_rate}: post-rejection reset stream vs fresh instance"),
             );
         }
+    }
+
+    #[test]
+    fn process_after_never_fed_flush_is_rejected() {
+        // A flush on a fresh instance still states end of stream, so the
+        // strictness is uniform: process afterwards is rejected until reset.
+        let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
+        let mut out = Vec::new();
+        r.flush(&mut out);
+        assert!(out.is_empty(), "never-fed flush must append nothing");
+        assert!(matches!(
+            r.process(&signal(10), &mut out),
+            Err(ResamplerError::ProcessAfterFlush)
+        ));
+        r.reset();
+        r.process(&signal(10), &mut out).unwrap();
     }
 
     #[test]
@@ -819,7 +902,7 @@ mod tests {
             let input = signal(500);
             let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
             let mut out = Vec::new();
-            r.process(&input, &mut out);
+            r.process(&input, &mut out).unwrap();
             r.flush(&mut out);
             let after_first = out.len();
             r.flush(&mut out);
@@ -846,7 +929,7 @@ mod tests {
 
             let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
             let mut out = Vec::new();
-            r.process(&[], &mut out);
+            r.process(&[], &mut out).unwrap();
             r.flush(&mut out);
             assert!(
                 out.is_empty(),
@@ -856,7 +939,7 @@ mod tests {
             // After a reset the suppression applies again.
             let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
             let mut out = Vec::new();
-            r.process(&signal(100), &mut out);
+            r.process(&signal(100), &mut out).unwrap();
             r.flush(&mut out);
             r.reset();
             let len = out.len();
@@ -867,20 +950,22 @@ mod tests {
                 "{in_rate}->{out_rate}: flush after reset with no input must append nothing"
             );
 
-            // An empty process on a flushed instance restarts the stream but
-            // feeds no samples, so the following flush must also append
-            // nothing.
+            // An empty process on a flushed instance is rejected like any
+            // other, so the following flush must still append nothing.
             let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
             let mut out = Vec::new();
-            r.process(&signal(100), &mut out);
+            r.process(&signal(100), &mut out).unwrap();
             r.flush(&mut out);
             let len = out.len();
-            r.process(&[], &mut out);
+            assert!(matches!(
+                r.process(&[], &mut out),
+                Err(ResamplerError::ProcessAfterFlush)
+            ));
             r.flush(&mut out);
             assert_eq!(
                 out.len(),
                 len,
-                "{in_rate}->{out_rate}: flush after only an empty post-flush process must append nothing"
+                "{in_rate}->{out_rate}: flush after a rejected post-flush process must append nothing"
             );
         }
     }
@@ -932,7 +1017,7 @@ mod tests {
         assert_eq!(r.latency_samples(), 0);
         let input = signal(500);
         let mut out = Vec::new();
-        r.process(&input, &mut out);
+        r.process(&input, &mut out).unwrap();
         let after_process = out.len();
         r.flush(&mut out);
         assert_eq!(
@@ -949,7 +1034,7 @@ mod tests {
         let input = signal(2000);
         let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
         let mut out = Vec::new();
-        r.process(&input, &mut out);
+        r.process(&input, &mut out).unwrap();
         r.flush(&mut out);
 
         // Independent reference using the engine's own phase-0 taps.
@@ -998,7 +1083,7 @@ mod tests {
         let input = signal(2000);
         let mut r = PolyphaseResampler::new(44100, 16000).unwrap();
         let mut out = Vec::new();
-        r.process(&input, &mut out);
+        r.process(&input, &mut out).unwrap();
         r.flush(&mut out);
 
         // Convolve the engine's own phase taps in its newest-tap-first order so
@@ -1064,7 +1149,7 @@ mod tests {
         let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
         let tail = r.as_exact().tpp - 1;
         let mut before = Vec::new();
-        r.process(&input, &mut before);
+        r.process(&input, &mut before).unwrap();
         let after_process = before.len();
         r.flush(&mut before);
         let total = before.len();
@@ -1091,11 +1176,11 @@ mod tests {
         let input = signal(1500);
         let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
         let mut a = Vec::new();
-        r.process(&input, &mut a);
+        r.process(&input, &mut a).unwrap();
         r.flush(&mut a);
         r.reset();
         let mut b = Vec::new();
-        r.process(&input, &mut b);
+        r.process(&input, &mut b).unwrap();
         r.flush(&mut b);
         assert_bit_identical(&a, &b, "reset vs fresh");
 
@@ -1111,7 +1196,7 @@ mod tests {
         let input = signal(64);
         let mut out = Vec::with_capacity(1 << 20);
         for _ in 0..1000 {
-            r.process(&input, &mut out);
+            r.process(&input, &mut out).unwrap();
         }
         r.flush(&mut out);
         assert_eq!(
@@ -1130,12 +1215,12 @@ mod tests {
     fn empty_input_is_a_no_op() {
         let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
         let mut out = Vec::new();
-        r.process(&[], &mut out);
+        r.process(&[], &mut out).unwrap();
         assert!(out.is_empty());
 
         let mut id = PolyphaseResampler::new(16000, 16000).unwrap();
         let mut out2 = Vec::new();
-        id.process(&[], &mut out2);
+        id.process(&[], &mut out2).unwrap();
         assert!(out2.is_empty());
     }
 
@@ -1212,14 +1297,28 @@ mod tests {
     }
 
     #[test]
-    fn debug_reports_rates_engine_and_latency() {
-        let r = PolyphaseResampler::new(48000, 16000).unwrap();
+    fn debug_reports_rates_engine_latency_and_stream_state() {
+        let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
         let s = format!("{r:?}");
         assert!(s.contains("PolyphaseResampler"), "debug output: {s}");
         assert!(s.contains("48000"), "debug output: {s}");
         assert!(s.contains("16000"), "debug output: {s}");
         assert!(s.contains("\"exact\""), "debug output: {s}");
         assert!(s.contains("latency_samples: 106"), "debug output: {s}");
+
+        // The stream state governs whether process is accepted, so Debug
+        // reports it through the whole lifecycle.
+        assert!(s.contains("stream: \"fresh\""), "debug output: {s}");
+        let mut out = Vec::new();
+        r.process(&signal(10), &mut out).unwrap();
+        let s = format!("{r:?}");
+        assert!(s.contains("stream: \"active\""), "debug output: {s}");
+        r.flush(&mut out);
+        let s = format!("{r:?}");
+        assert!(s.contains("stream: \"flushed\""), "debug output: {s}");
+        r.reset();
+        let s = format!("{r:?}");
+        assert!(s.contains("stream: \"fresh\""), "debug output: {s}");
 
         let id = PolyphaseResampler::new(16000, 16000).unwrap();
         let s = format!("{id:?}");
@@ -1288,12 +1387,12 @@ mod tests {
             let mut exact = PolyphaseResampler::new(in_rate, out_rate).unwrap();
             assert_eq!(exact.engine_kind(), EngineKind::Exact);
             let mut a = Vec::new();
-            exact.process(&input, &mut a);
+            exact.process(&input, &mut a).unwrap();
             exact.flush(&mut a);
 
             let mut general = PolyphaseResampler::new_forced_general(in_rate, out_rate);
             let mut b = Vec::new();
-            general.process(&input, &mut b);
+            general.process(&input, &mut b).unwrap();
             general.flush(&mut b);
 
             let amp_e = tone_amplitude(&a[400..a.len() - 400], f, r_out);
@@ -1404,7 +1503,7 @@ mod tests {
         let input = signal(64);
         let mut out = Vec::with_capacity(1 << 20);
         for _ in 0..1000 {
-            r.process(&input, &mut out);
+            r.process(&input, &mut out).unwrap();
         }
         r.flush(&mut out);
         assert_eq!(

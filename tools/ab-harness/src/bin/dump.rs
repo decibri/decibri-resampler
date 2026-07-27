@@ -5,9 +5,13 @@
 //! Everything (signal, chunk sizes, stream lengths, lifecycle choices) derives
 //! from one fixed xorshift32 stream consumed in a fixed order, so two builds of
 //! this identical file over the same library API produce output files that are
-//! comparable sample-for-sample. Streams end with a flush; even-numbered
-//! streams restart via explicit reset, odd ones via the process-after-flush
-//! auto-reset, so both documented lifecycle paths are exercised at volume.
+//! comparable sample-for-sample. Every stream ends with a flush followed by an
+//! explicit reset, the one documented restart path: process after flush is
+//! rejected from 0.4.0, so the restart is always explicit. Chunk seams, flush
+//! tails, and the reset restart are exercised at volume. Under 0.3.1 and
+//! earlier the explicit reset produces the same output as the removed
+//! auto-restart path, so dumps from this source are comparable across that
+//! boundary.
 
 use decibri_resampler::{PolyphaseResampler, Resampler};
 use std::fs::File;
@@ -65,7 +69,7 @@ fn main() {
             let roll = rng.next();
             if roll.is_multiple_of(31) {
                 // Occasional empty call: must be a no-op mid-stream.
-                r.process(&[], &mut out);
+                r.process(&[], &mut out).unwrap();
                 continue;
             }
             // Chunk sizes 1..=4096 with a bias toward 1 (seam stress).
@@ -76,15 +80,13 @@ fn main() {
             };
             chunk = chunk.min(stream_len - fed);
             let buf: Vec<f32> = (0..chunk).map(|_| rng.sample()).collect();
-            r.process(&buf, &mut out);
+            r.process(&buf, &mut out).unwrap();
             fed += chunk;
             drain(&mut w, &mut out, &mut total);
         }
         r.flush(&mut out);
         drain(&mut w, &mut out, &mut total);
-        if streams.is_multiple_of(2) {
-            r.reset();
-        }
+        r.reset();
         streams += 1;
     }
     w.flush().unwrap();

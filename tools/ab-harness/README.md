@@ -45,10 +45,12 @@ build.
   multi-stream run, written as raw little-endian f32. One fixed PRNG drives
   the signal, the chunk sizes (1 to 4096, biased toward 1, with occasional
   empty `process` calls), and the stream lengths (20k to 220k inputs). Every
-  stream ends in a `flush`; streams alternate the explicit-`reset` restart and
-  the process-after-flush restart. Chunk seams, flush tails, and both restart
-  paths are therefore exercised at volume. Identical builds produce identical
-  files.
+  stream ends in a `flush` followed by an explicit `reset` (process after
+  flush is rejected from 0.4.0, so the restart is always explicit; under
+  0.3.1 and earlier the explicit reset produces the same output as the
+  removed auto-restart, so dumps are comparable across that boundary). Chunk
+  seams, flush tails, and the reset restart are therefore exercised at
+  volume. Identical builds produce identical files.
 - `cmp <file_a> <file_b>`: byte-compares two dumps sample-for-sample and
   reports the total sample count, the number of differing samples, the maximum
   ULP distance, and the first differing indices. `diffs=0` is the pass

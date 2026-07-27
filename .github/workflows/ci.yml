@@ -53,6 +53,14 @@ jobs:
       # `cargo test --all-targets` does not run doctests, so the README usage
       # example is exercised separately here.
       - run: cargo test --doc
+      # The process-after-flush rejection is release-path behaviour: a
+      # debug-assertion implementation of the guard would pass every
+      # debug-profile cell and vanish in consumers' release builds. This run
+      # is the cell that fails on such an implementation. No --all-targets:
+      # that flag excludes doctests, and the crate has no benches, examples,
+      # or bins for it to reach, so the plain form covers everything
+      # (unit + integration + doctests) in release.
+      - run: cargo test --release
 
   test-32bit:
     name: Test (i686, 32-bit)

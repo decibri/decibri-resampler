@@ -38,10 +38,11 @@ let mut resampler = PolyphaseResampler::new(48_000, 16_000).unwrap();
 
 // Feed successive chunks of any size; resampled output is appended to the buffer.
 let mut output = Vec::new();
-resampler.process(&[0.0_f32; 480], &mut output);
-resampler.process(&[0.0_f32; 320], &mut output);
+resampler.process(&[0.0_f32; 480], &mut output).unwrap();
+resampler.process(&[0.0_f32; 320], &mut output).unwrap();
 
-// Drain the filter tail at end of stream.
+// Drain the filter tail at end of stream. To start another stream on the same
+// instance, call reset first: process after flush without a reset is rejected.
 resampler.flush(&mut output);
 
 assert!(!output.is_empty());
@@ -52,13 +53,13 @@ assert!(!output.is_empty());
 The crate's public surface is the `Resampler` trait, implemented by `PolyphaseResampler`. Input and output are a single mono `f32` channel; channel handling and sample-format conversion are out of scope.
 
 - `PolyphaseResampler::new(in_rate, out_rate)` constructs a resampler for a fixed input and output rate pair. It returns `ResamplerError::ZeroSampleRate` if either rate is zero, and `ResamplerError::RatePairUnsupported` if the pair would require an anti-aliasing filter beyond the supported maximum length (reachable only for pathological integer rates, never for real audio rates).
-- `process(&[f32], &mut Vec<f32>)` consumes an input chunk of any length and appends the resampled output, which is variable in length and may be empty for a small input.
+- `process(&[f32], &mut Vec<f32>) -> Result<(), ResamplerError>` consumes an input chunk of any length and appends the resampled output, which is variable in length and may be empty for a small input. It returns `ResamplerError::ProcessAfterFlush` when called after `flush` with no intervening `reset`; the rejected call consumes nothing, appends nothing, and changes no state.
 - `flush(&mut Vec<f32>)` drains the group-delay tail into the output buffer at end of stream.
 - `latency_samples() -> usize` reports the constant algorithmic latency in output samples.
 - `is_identity() -> bool` is true when the input and output rates are equal.
 - `reset()` clears all streaming state, keeping the configured rates.
 
-The streaming lifecycle: feed `process` for the life of a stream, call `flush` at end of stream, and call `reset` to reuse the instance for a new stream. `flush` is idempotent (a repeated `flush` appends nothing) and appends nothing when no samples were processed. After a `flush`, a subsequent `process` begins a new stream, exactly as if `reset` had been called first.
+The streaming lifecycle: feed `process` for the life of a stream, call `flush` at end of stream, and call `reset` to start the next stream on the same instance. `flush` is idempotent (a repeated `flush` appends nothing) and appends nothing when no samples were processed. After a `flush`, a `process` call without an intervening `reset` is rejected with `ResamplerError::ProcessAfterFlush`, in release builds as well as debug; the rejected call consumes nothing, appends nothing, and changes no state, and the instance remains usable after a `reset`. The asymmetry is deliberate: a repeated `flush` restates that the stream has ended, which is redundant but not contradictory, while a `process` after `flush` contradicts it, and the contradiction is reported rather than silently resolved.
 
 ## License
 

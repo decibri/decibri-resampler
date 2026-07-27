@@ -27,7 +27,7 @@ fn sine(freq: f64, rate: f64, n: usize) -> Vec<f32> {
 fn resample_process_only(in_rate: u32, out_rate: u32, input: &[f32]) -> Vec<f32> {
     let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
     let mut out = Vec::new();
-    r.process(input, &mut out);
+    r.process(input, &mut out).unwrap();
     out
 }
 
@@ -35,7 +35,7 @@ fn resample_process_only(in_rate: u32, out_rate: u32, input: &[f32]) -> Vec<f32>
 fn resample_full(in_rate: u32, out_rate: u32, input: &[f32]) -> Vec<f32> {
     let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
     let mut out = Vec::new();
-    r.process(input, &mut out);
+    r.process(input, &mut out).unwrap();
     r.flush(&mut out);
     out
 }
