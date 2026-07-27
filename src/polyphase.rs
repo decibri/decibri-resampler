@@ -13,8 +13,8 @@
 //!   and linear interpolation between adjacent phases.
 //!
 //! All three share the unit-2 push-and-drain streaming discipline (a fixed-size
-//! input-history ring, outputs emitted as their newest tap arrives), so chunk
-//! boundaries are invisible in the output for every engine.
+//! mirrored input-history buffer, outputs emitted as their newest tap arrives),
+//! so chunk boundaries are invisible in the output for every engine.
 
 use crate::kernel;
 use crate::resampler::Resampler;
@@ -42,7 +42,7 @@ const GENERAL_PHASES: usize = 512;
 /// Largest reduced phase count `L` the exact engine handles; above this the
 /// general engine is used.
 ///
-/// The exact table is `L * tpp` f32 values and grows linearly with `L`; the
+/// The exact table is `L * tpp` f64 values and grows linearly with `L`; the
 /// general table is fixed at `GENERAL_PHASES * tpp`. Every common audio rate
 /// reduces to `L <= 640` when converting to 16 kHz or 48 kHz (the largest is
 /// 11025, with `L = 640`), so 1024 routes all of them to the exact engine with
@@ -56,10 +56,10 @@ const MAX_EXACT_PHASES: usize = 1024;
 /// rejects a rate pair whose prototype would exceed this length.
 ///
 /// The cap bounds everything downstream that scales with the prototype: the
-/// phase-decomposed coefficient table holds at most about this many f32 values
-/// (roughly 16 MiB) plus one partial row of zero padding, construction work is
-/// linear in it, and the input-history ring and per-output tap loop are bounded
-/// by `tpp = N / L`, which cannot exceed it.
+/// phase-decomposed coefficient table holds at most about this many f64 values
+/// (roughly 32 MiB) plus one partial row of zero padding, construction work is
+/// linear in it, and the input-history buffer and per-output tap loop are
+/// bounded by `tpp = N / L`, which cannot exceed it.
 const MAX_FILTER_TAPS: usize = 1 << 22;
 
 /// Greatest common divisor (Euclid).
@@ -72,87 +72,55 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-// ===== Exact rational engine ================================================
+// ===== Shared streaming skeleton ============================================
 
-/// Exact rational `L/M` polyphase engine: `L` phases, `M` decimation, exact
-/// integer phase stepping, no interpolation.
-struct ExactEngine {
-    l: usize,
-    m: usize,
+/// Per-engine numerical core driven by [`Skeleton`]. Given the contiguous
+/// input-history window for the current output (oldest..newest, `tpp` values),
+/// `step` computes one output sample and advances the core's own phase state,
+/// returning the sample and how many input samples `input_base` moves by.
+trait Core {
+    fn step(&mut self, window: &[f64]) -> (f32, u64);
+    fn reset(&mut self);
+}
+
+/// Shared push-and-drain streaming skeleton. It owns the input history and
+/// the output cadence (which input index each output lands on); the core only
+/// ever sees a contiguous window slice.
+///
+/// The history is mirrored: `hist` is `2 * tpp` long, each sample is written
+/// at `pos` and `pos + tpp`, and `pos` advances mod `tpp`, so the `tpp` newest
+/// samples are always contiguous as `hist[pos + 1 .. pos + 1 + tpp]`
+/// (oldest..newest) and no wrap arithmetic reaches the cores.
+///
+/// The history stores each `f32` input sample widened once to `f64` at push.
+/// Widening is exact for every `f32` value (normals, denormals, signed
+/// zeros), so the stored value is bit-identical to the per-tap `as f64`
+/// conversion it replaces; a sample is pushed once and read `tpp` times.
+struct Skeleton<C> {
+    core: C,
     tpp: usize,
-    table: Vec<f32>,
-    ring: Vec<f32>,
-    head: usize,
-    phase: usize,
+    hist: Vec<f64>,
+    pos: usize,
+    /// Absolute input index of the newest tap the next output needs.
     input_base: u64,
     next_in: u64,
     latency: usize,
 }
 
-impl ExactEngine {
-    fn new(in_rate: u32, out_rate: u32, l: usize, m: usize) -> Self {
-        let proto =
-            kernel::build_prototype(in_rate, out_rate, m as u32, kernel::DESIGN_STOPBAND_DB);
-        let n = proto.num_taps;
-        let tpp = n.div_ceil(l);
-
-        // Decompose into L phases: phase p, tap j is h[p + L*j], scaled by L for
-        // unity passband gain. Indices at or past N are the zero padding.
-        let l_f = l as f64;
-        let mut table = vec![0.0_f32; l * tpp];
-        for (p, row) in table.chunks_exact_mut(tpp).enumerate() {
-            for (j, slot) in row.iter_mut().enumerate() {
-                let idx = p + l * j;
-                if idx < n {
-                    *slot = (proto.coeffs[idx] * l_f) as f32;
-                }
-            }
-        }
-
-        Self {
-            l,
-            m,
-            tpp,
-            table,
-            ring: vec![0.0_f32; tpp],
-            head: tpp - 1,
-            phase: 0,
-            input_base: 0,
-            next_in: 0,
-            latency: proto.group_delay_out,
-        }
-    }
-
-    fn compute_output(&self) -> f32 {
-        let base = self.phase * self.tpp;
-        let taps = &self.table[base..base + self.tpp];
-        let head = self.head;
-        let tpp = self.tpp;
-        let mut acc = 0.0_f64;
-        let mut j = 0usize;
-        while j <= head {
-            acc += taps[j] as f64 * self.ring[head - j] as f64;
-            j += 1;
-        }
-        while j < tpp {
-            acc += taps[j] as f64 * self.ring[head + tpp - j] as f64;
-            j += 1;
-        }
-        acc as f32
-    }
-
+impl<C: Core> Skeleton<C> {
     fn push_and_drain(&mut self, sample: f32, output: &mut Vec<f32>) {
-        self.head = (self.head + 1) % self.tpp;
-        self.ring[self.head] = sample;
+        self.pos = (self.pos + 1) % self.tpp;
+        let wide = f64::from(sample);
+        self.hist[self.pos] = wide;
+        self.hist[self.pos + self.tpp] = wide;
         let idx = self.next_in;
         self.next_in += 1;
 
         while self.input_base == idx {
-            let y = self.compute_output();
+            let window = &self.hist[self.pos + 1..self.pos + 1 + self.tpp];
+            let (y, advance) = self.core.step(window);
             output.push(y);
-            self.phase += self.m;
-            self.input_base += (self.phase / self.l) as u64;
-            self.phase %= self.l;
+            self.input_base += advance;
         }
     }
 
@@ -169,39 +137,161 @@ impl ExactEngine {
     }
 
     fn reset(&mut self) {
-        self.ring.fill(0.0);
-        self.head = self.tpp - 1;
-        self.phase = 0;
+        self.hist.fill(0.0);
+        self.pos = self.tpp - 1;
         self.input_base = 0;
         self.next_in = 0;
+        self.core.reset();
+    }
+}
+
+// ===== Exact rational engine ================================================
+
+/// Exact rational `L/M` polyphase core: `L` phases, `M` decimation, exact
+/// integer phase stepping, no interpolation.
+struct ExactCore {
+    l: usize,
+    m: usize,
+    table: Vec<f64>,
+    phase: usize,
+}
+
+impl Core for ExactCore {
+    fn step(&mut self, window: &[f64]) -> (f32, u64) {
+        let tpp = window.len();
+        let base = self.phase * tpp;
+        let taps = &self.table[base..base + tpp];
+        let mut acc = 0.0_f64;
+        for j in 0..tpp {
+            acc += taps[j] * window[tpp - 1 - j];
+        }
+        let y = acc as f32;
+
+        self.phase += self.m;
+        let advance = (self.phase / self.l) as u64;
+        self.phase %= self.l;
+        (y, advance)
+    }
+
+    fn reset(&mut self) {
+        self.phase = 0;
+    }
+}
+
+type ExactEngine = Skeleton<ExactCore>;
+
+impl Skeleton<ExactCore> {
+    fn new(in_rate: u32, out_rate: u32, l: usize, m: usize) -> Self {
+        let proto =
+            kernel::build_prototype(in_rate, out_rate, m as u32, kernel::DESIGN_STOPBAND_DB);
+        let n = proto.num_taps;
+        let tpp = n.div_ceil(l);
+
+        // Decompose into L phases: phase p, tap j is h[p + L*j], scaled by L for
+        // unity passband gain. Indices at or past N are the zero padding. Each
+        // slot stores the f32-quantized tap widened back to f64: the `as f32`
+        // narrowing fixes the tap value, and widening is exact, so the stored
+        // f64 is bit-identical to converting that f32 at every use and the
+        // accumulated sum cannot move. The f32 round trip is load-bearing;
+        // storing the unquantized f64 product would change output bits.
+        let l_f = l as f64;
+        let mut table = vec![0.0_f64; l * tpp];
+        for (p, row) in table.chunks_exact_mut(tpp).enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                let idx = p + l * j;
+                if idx < n {
+                    *slot = f64::from((proto.coeffs[idx] * l_f) as f32);
+                }
+            }
+        }
+
+        Self {
+            core: ExactCore {
+                l,
+                m,
+                table,
+                phase: 0,
+            },
+            tpp,
+            hist: vec![0.0_f64; 2 * tpp],
+            pos: tpp - 1,
+            input_base: 0,
+            next_in: 0,
+            latency: proto.group_delay_out,
+        }
     }
 }
 
 // ===== Arbitrary-ratio general engine =======================================
 
-/// Arbitrary-ratio engine: a `GENERAL_PHASES`-phase oversampled prototype with
+/// Arbitrary-ratio core: a `GENERAL_PHASES`-phase oversampled prototype with
 /// an exact-rational fixed-point phase accumulator and linear interpolation
 /// between adjacent phases.
-struct GeneralEngine {
+struct GeneralCore {
     in_rate: u64,
     out_rate: u64,
     phases: usize,
-    tpp: usize,
-    table: Vec<f32>,
-    ring: Vec<f32>,
-    head: usize,
-    /// Absolute input index of the newest tap the next output needs.
-    input_base: u64,
+    table: Vec<f64>,
     /// Sub-sample position numerator over `out_rate`, in `0..out_rate`.
     rem: u64,
-    next_in: u64,
-    /// Phase and interpolation fraction for the current output (set per output).
-    phase: usize,
-    eta: f64,
-    latency: usize,
 }
 
-impl GeneralEngine {
+impl Core for GeneralCore {
+    fn step(&mut self, window: &[f64]) -> (f32, u64) {
+        // Sub-sample position from the current remainder, by exact integer
+        // math: phase = floor(rem*P / out), eta = (rem*P mod out) / out.
+        let rp = self.rem * self.phases as u64;
+        let phase = (rp / self.out_rate) as usize;
+        let eta = (rp % self.out_rate) as f64 / self.out_rate as f64;
+
+        let tpp = window.len();
+        // The current phase's taps, and the next phase's for interpolation. The
+        // wrap test (top phase interpolates toward phase 0 of the next input
+        // sample, tap j+1) is invariant over the tap loop, so it is decided
+        // once here and each branch holds its two tap slices; the per-tap
+        // arithmetic and accumulation order are identical in both branches.
+        let taps_p = &self.table[phase * tpp..(phase + 1) * tpp];
+        let wrap = phase + 1 == self.phases;
+
+        let mut acc = 0.0_f64;
+        if wrap {
+            let taps_next = &self.table[0..tpp];
+            let coef = |j: usize| -> f64 {
+                let a = taps_p[j];
+                let b = if j + 1 < tpp { taps_next[j + 1] } else { 0.0 };
+                a + eta * (b - a)
+            };
+            for j in 0..tpp {
+                acc += coef(j) * window[tpp - 1 - j];
+            }
+        } else {
+            let taps_next = &self.table[(phase + 1) * tpp..(phase + 2) * tpp];
+            let coef = |j: usize| -> f64 {
+                let a = taps_p[j];
+                let b = taps_next[j];
+                a + eta * (b - a)
+            };
+            for j in 0..tpp {
+                acc += coef(j) * window[tpp - 1 - j];
+            }
+        }
+        let y = acc as f32;
+
+        // Advance the input position by exactly in/out (Bresenham).
+        self.rem += self.in_rate;
+        let advance = self.rem / self.out_rate;
+        self.rem %= self.out_rate;
+        (y, advance)
+    }
+
+    fn reset(&mut self) {
+        self.rem = 0;
+    }
+}
+
+type GeneralEngine = Skeleton<GeneralCore>;
+
+impl Skeleton<GeneralCore> {
     fn new(in_rate: u32, out_rate: u32) -> Self {
         let phases = GENERAL_PHASES;
         let (coeffs, n) = kernel::build_oversampled_prototype(
@@ -213,13 +303,16 @@ impl GeneralEngine {
         let tpp = n.div_ceil(phases);
 
         // Phase p, tap j is h[p + phases*j], scaled by `phases` for unity gain.
+        // As in the exact engine, each slot stores the f32-quantized tap
+        // widened back to f64; the f32 round trip is load-bearing for
+        // bit-identical output.
         let scale = phases as f64;
-        let mut table = vec![0.0_f32; phases * tpp];
+        let mut table = vec![0.0_f64; phases * tpp];
         for (p, row) in table.chunks_exact_mut(tpp).enumerate() {
             for (j, slot) in row.iter_mut().enumerate() {
                 let idx = p + phases * j;
                 if idx < n {
-                    *slot = (coeffs[idx] * scale) as f32;
+                    *slot = f64::from((coeffs[idx] * scale) as f32);
                 }
             }
         }
@@ -235,118 +328,20 @@ impl GeneralEngine {
         let latency = usize::try_from((num + den / 2) / den).unwrap_or(usize::MAX);
 
         Self {
-            in_rate: u64::from(in_rate),
-            out_rate: u64::from(out_rate),
-            phases,
+            core: GeneralCore {
+                in_rate: u64::from(in_rate),
+                out_rate: u64::from(out_rate),
+                phases,
+                table,
+                rem: 0,
+            },
             tpp,
-            table,
-            ring: vec![0.0_f32; tpp],
-            head: tpp - 1,
+            hist: vec![0.0_f64; 2 * tpp],
+            pos: tpp - 1,
             input_base: 0,
-            rem: 0,
             next_in: 0,
-            phase: 0,
-            eta: 0.0,
             latency,
         }
-    }
-
-    fn compute_output(&self) -> f32 {
-        let tpp = self.tpp;
-        let head = self.head;
-        let eta = self.eta;
-        // The current phase's taps, and the next phase's for interpolation. The
-        // wrap test (top phase interpolates toward phase 0 of the next input
-        // sample, tap j+1) is invariant over the tap loop, so it is decided
-        // once here and each branch holds its two tap slices; the per-tap
-        // arithmetic and accumulation order are identical in both branches.
-        let taps_p = &self.table[self.phase * tpp..(self.phase + 1) * tpp];
-        let wrap = self.phase + 1 == self.phases;
-
-        let mut acc = 0.0_f64;
-        if wrap {
-            let taps_next = &self.table[0..tpp];
-            let coef = |j: usize| -> f64 {
-                let a = taps_p[j] as f64;
-                let b = if j + 1 < tpp {
-                    taps_next[j + 1] as f64
-                } else {
-                    0.0
-                };
-                a + eta * (b - a)
-            };
-            let mut j = 0usize;
-            while j <= head {
-                acc += coef(j) * self.ring[head - j] as f64;
-                j += 1;
-            }
-            while j < tpp {
-                acc += coef(j) * self.ring[head + tpp - j] as f64;
-                j += 1;
-            }
-        } else {
-            let taps_next = &self.table[(self.phase + 1) * tpp..(self.phase + 2) * tpp];
-            let coef = |j: usize| -> f64 {
-                let a = taps_p[j] as f64;
-                let b = taps_next[j] as f64;
-                a + eta * (b - a)
-            };
-            let mut j = 0usize;
-            while j <= head {
-                acc += coef(j) * self.ring[head - j] as f64;
-                j += 1;
-            }
-            while j < tpp {
-                acc += coef(j) * self.ring[head + tpp - j] as f64;
-                j += 1;
-            }
-        }
-        acc as f32
-    }
-
-    fn push_and_drain(&mut self, sample: f32, output: &mut Vec<f32>) {
-        self.head = (self.head + 1) % self.tpp;
-        self.ring[self.head] = sample;
-        let idx = self.next_in;
-        self.next_in += 1;
-
-        while self.input_base == idx {
-            // Sub-sample position from the current remainder, by exact integer
-            // math: phase = floor(rem*P / out), eta = (rem*P mod out) / out.
-            let rp = self.rem * self.phases as u64;
-            self.phase = (rp / self.out_rate) as usize;
-            self.eta = (rp % self.out_rate) as f64 / self.out_rate as f64;
-
-            let y = self.compute_output();
-            output.push(y);
-
-            // Advance the input position by exactly in/out (Bresenham).
-            self.rem += self.in_rate;
-            self.input_base += self.rem / self.out_rate;
-            self.rem %= self.out_rate;
-        }
-    }
-
-    fn process(&mut self, input: &[f32], output: &mut Vec<f32>) {
-        for &sample in input {
-            self.push_and_drain(sample, output);
-        }
-    }
-
-    fn flush(&mut self, output: &mut Vec<f32>) {
-        for _ in 0..(self.tpp - 1) {
-            self.push_and_drain(0.0, output);
-        }
-    }
-
-    fn reset(&mut self) {
-        self.ring.fill(0.0);
-        self.head = self.tpp - 1;
-        self.input_base = 0;
-        self.rem = 0;
-        self.next_in = 0;
-        self.phase = 0;
-        self.eta = 0.0;
     }
 }
 
@@ -957,11 +952,11 @@ mod tests {
         r.process(&input, &mut out);
         r.flush(&mut out);
 
-        // Independent reference using the engine's own f32 phase-0 taps.
+        // Independent reference using the engine's own phase-0 taps.
         let ex = r.as_exact();
         let tpp = ex.tpp;
-        let m = ex.m as i64;
-        let taps = &ex.table[0..tpp];
+        let m = ex.core.m as i64;
+        let taps = &ex.core.table[0..tpp];
         let k = input.len() as i64;
         let max_base = k - 1 + (tpp as i64 - 1);
         let mut reference = Vec::new();
@@ -979,7 +974,7 @@ mod tests {
                 } else {
                     0.0
                 };
-                acc += tap as f64 * xv as f64;
+                acc += tap * xv as f64;
             }
             reference.push(acc as f32);
             n += 1;
@@ -1009,10 +1004,10 @@ mod tests {
         // Convolve the engine's own phase taps in its newest-tap-first order so
         // the comparison isolates the indexing and stepping, not the coefficients.
         let ex = r.as_exact();
-        let l = ex.l as u64;
-        let m = ex.m as u64;
+        let l = ex.core.l as u64;
+        let m = ex.core.m as u64;
         let tpp = ex.tpp;
-        let table = &ex.table;
+        let table = &ex.core.table;
 
         let k = input.len() as i64;
         let max_base = k - 1 + (tpp as i64 - 1);
@@ -1034,7 +1029,7 @@ mod tests {
                 } else {
                     0.0
                 };
-                acc += tap as f64 * xv as f64;
+                acc += tap * xv as f64;
             }
             reference.push(acc as f32);
             n += 1;
@@ -1111,8 +1106,8 @@ mod tests {
     #[test]
     fn no_steady_state_reallocation() {
         let mut r = PolyphaseResampler::new(48000, 16000).unwrap();
-        let ring_cap = r.as_exact().ring.capacity();
-        let table_cap = r.as_exact().table.capacity();
+        let ring_cap = r.as_exact().hist.capacity();
+        let table_cap = r.as_exact().core.table.capacity();
         let input = signal(64);
         let mut out = Vec::with_capacity(1 << 20);
         for _ in 0..1000 {
@@ -1120,12 +1115,12 @@ mod tests {
         }
         r.flush(&mut out);
         assert_eq!(
-            r.as_exact().ring.capacity(),
+            r.as_exact().hist.capacity(),
             ring_cap,
-            "ring must not reallocate"
+            "hist must not reallocate"
         );
         assert_eq!(
-            r.as_exact().table.capacity(),
+            r.as_exact().core.table.capacity(),
             table_cap,
             "table must not reallocate"
         );
@@ -1209,7 +1204,7 @@ mod tests {
         // reduced phase count the exact engine accepts.
         let r = PolyphaseResampler::new(1023, 1024).unwrap();
         assert_eq!(r.engine_kind(), EngineKind::Exact);
-        assert_eq!(r.as_exact().l, MAX_EXACT_PHASES);
+        assert_eq!(r.as_exact().core.l, MAX_EXACT_PHASES);
 
         // 1024 -> 1025 is coprime, so L = 1025, one past the cap: general.
         let r = PolyphaseResampler::new(1024, 1025).unwrap();
@@ -1317,11 +1312,95 @@ mod tests {
         );
     }
 
+    // FNV-1a over the f64 bit patterns, little-endian, in index order.
+    fn fnv1a_f64(values: &[f64]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for v in values {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    fn count_negative_zeros(values: &[f64]) -> usize {
+        values
+            .iter()
+            .filter(|v| v.to_bits() == (-0.0_f64).to_bits())
+            .count()
+    }
+
+    #[test]
+    fn shipped_tables_are_byte_pinned() {
+        // The kernel tests pin the f64 prototype one stage upstream; this pins
+        // the table the engines actually read (phase-decomposed, L-scaled,
+        // f32-quantized, widened to f64), so a defect introduced during
+        // decomposition (ordering, scaling, padding, or the sign of an exactly
+        // zero tap) fails here even when it provably cannot move any output
+        // sample. The negative-zero slot count is asserted separately because
+        // the sign of a zero tap is the class a high-volume output A/B cannot
+        // see. The pinned hashes were generated from tables verified
+        // byte-identical to the widened published-0.3.0 tables by this
+        // release's cross-build coefficient compare.
+        let exact: &[(u32, u32, usize, usize, u64)] = &[
+            (48_000, 16_000, 637, 3, 0x1108_b704_47b4_7158),
+            (44_100, 16_000, 93_600, 2, 0x8058_2cce_9b84_4207),
+        ];
+        for &(in_rate, out_rate, slots, neg_zeros, pin) in exact {
+            let r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let table = &r.as_exact().core.table;
+            assert_eq!(table.len(), slots, "{in_rate}->{out_rate} table length");
+            assert_eq!(
+                count_negative_zeros(table),
+                neg_zeros,
+                "{in_rate}->{out_rate} negative-zero slot count"
+            );
+            let h = fnv1a_f64(table);
+            assert_eq!(
+                h, pin,
+                "{in_rate}->{out_rate} table hash {h:#018x} differs from the pin"
+            );
+        }
+
+        let r = PolyphaseResampler::new(44_101, 16_000).unwrap();
+        let table = &r.as_general().core.table;
+        assert_eq!(table.len(), 299_520, "44101->16000 table length");
+        assert_eq!(
+            count_negative_zeros(table),
+            0,
+            "44101->16000 negative-zero slot count"
+        );
+        let h = fnv1a_f64(table);
+        assert_eq!(
+            h, 0x59f3_850c_028a_77e1,
+            "44101->16000 table hash {h:#018x} differs from the pin"
+        );
+    }
+
+    #[test]
+    fn general_latency_pinned_for_16000_to_44101() {
+        // 16000 -> 44101 previously had no latency coverage anywhere. Its
+        // rounding remainder is nonzero but below one half (the saturation
+        // test's pair has a remainder of exactly zero), so this pin catches a
+        // ceil-direction regression of the latency rounding term, while
+        // general_latency_matches_impulse_peak (remainder above one half)
+        // catches truncation: the two general pairs bracket the term. The pin
+        // is the closed-form group delay
+        // round((N-1) * out / (2 * phases * in)); the impulse-peak assertion
+        // ties it to the realized filter.
+        let r = PolyphaseResampler::new(16_000, 44_101).unwrap();
+        assert_eq!(r.engine_kind(), EngineKind::General);
+        assert_eq!(r.latency_samples(), 292);
+        let out = collect_single(16_000, 44_101, &[1.0]);
+        assert_eq!(argmax_abs(&out), r.latency_samples());
+    }
+
     #[test]
     fn general_no_steady_state_reallocation() {
         let mut r = PolyphaseResampler::new(44101, 16000).unwrap();
-        let ring_cap = r.as_general().ring.capacity();
-        let table_cap = r.as_general().table.capacity();
+        let ring_cap = r.as_general().hist.capacity();
+        let table_cap = r.as_general().core.table.capacity();
         let input = signal(64);
         let mut out = Vec::with_capacity(1 << 20);
         for _ in 0..1000 {
@@ -1329,12 +1408,12 @@ mod tests {
         }
         r.flush(&mut out);
         assert_eq!(
-            r.as_general().ring.capacity(),
+            r.as_general().hist.capacity(),
             ring_cap,
-            "ring must not reallocate"
+            "hist must not reallocate"
         );
         assert_eq!(
-            r.as_general().table.capacity(),
+            r.as_general().core.table.capacity(),
             table_cap,
             "table must not reallocate"
         );

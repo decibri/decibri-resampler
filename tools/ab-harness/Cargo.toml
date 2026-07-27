@@ -1,0 +1,13 @@
+[package]
+name = "ab-harness"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+description = "A/B determinism harness for decibri-resampler. Development tool, not part of the published crate."
+
+[dependencies]
+decibri-resampler = { path = "../.." }
+
+[workspace]

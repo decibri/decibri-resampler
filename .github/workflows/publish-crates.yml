@@ -45,9 +45,7 @@ jobs:
 
           # Single-crate Cargo.toml: the `[package]` block carries a literal
           # `version = "..."` line at column 0, so the first unindented match is
-          # the crate version. (decibri's workspace Cargo.toml relies on the same
-          # first-match rule, but there the literal lives in `[workspace.package]`
-          # while member crates use `version.workspace = true`.)
+          # the crate version.
           CARGO_VERSION=$(grep -oP '^version\s*=\s*"\K[^"]+' Cargo.toml | head -1)
           if [ -z "$CARGO_VERSION" ]; then
             echo "ERROR: could not extract version from Cargo.toml"
@@ -75,10 +73,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # No system libraries are installed here. decibri's publish job installs
-      # ALSA headers because its `cpal` transitive dep needs them during the
-      # `cargo publish` verify build; this crate's only dependency is thiserror,
-      # so the verify build links nothing platform-specific.
+      # No system libraries are installed here: this crate's only dependency is
+      # thiserror, so the verify build links nothing platform-specific.
 
       - name: Dry-run package and verify build (no publish)
         # The dry-run path: a workflow_dispatch with `publish` unticked packages
