@@ -1,8 +1,27 @@
+<!-- markdownlint-disable MD024 -->
+
 # Changelog
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Notable changes to `decibri-resampler`, by published version. The crate follows
 semantic versioning; in the `0.x` range, minor versions may contain breaking
 changes and patch versions do not.
+
+## [0.4.1] - 2026-12-21
+
+### Added
+
+- **`PolyphaseResampler::max_output_len` returns the most samples that one `process` call can append.** For `input_len` input samples the value is `ceil(input_len * out_rate / in_rate)`. For equal rates it is `input_len`.
+- **`PolyphaseResampler::max_flush_len` returns the most samples that one `flush` can append.** The value never exceeds `2 * latency_samples() + 1`. For equal rates it is `0`.
+
+### Changed
+
+- **The documentation of `Resampler` and the README state when `process` and `flush` reallocate the caller's buffer.** Both calls append to the buffer, and growing it reallocates it when its spare capacity is too small. A caller that reserves `max_output_len(n)` samples before a `process` call of `n` samples, or `max_flush_len()` samples before a `flush`, gets no allocation from the call.
+
+### Removed
+
+- **The `thiserror` dependency is removed.** `ResamplerError` implements `Display` and `std::error::Error` directly, with the same message text and the same traits. A default build of the crate has no dependency.
 
 ## 0.4.0 (2026-07-27)
 

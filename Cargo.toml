@@ -1,6 +1,6 @@
 [package]
 name = "decibri-resampler"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -15,7 +15,6 @@ exclude = ["assets/", ".github/", "tools/"]
 all-features = true
 
 [dependencies]
-thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 
 [features]

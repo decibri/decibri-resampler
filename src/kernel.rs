@@ -533,10 +533,10 @@ mod tests {
         }
 
         // Oversampled prototypes (the arbitrary-ratio path), 512 phases, both
-        // directions. 16000 -> 44101 carries grid-aligned sinc-zero candidate
-        // taps, the value class of the signed-zero defect, and is pinned by
-        // nothing else.
-        for (in_rate, out_rate) in [(44101u32, 16000u32), (16000, 44101)] {
+        // directions. The prototype of 16000 -> 44101 has coefficients that
+        // are exactly zero, so the mirror step flips the sign of a zero
+        // there. The prototype of 44101 -> 16000 has none.
+        for (in_rate, out_rate, has_zero) in [(44101u32, 16000u32, false), (16000, 44101, true)] {
             let (coeffs, n) =
                 build_oversampled_prototype(in_rate, out_rate, 512, DESIGN_STOPBAND_DB);
             let fs_op = 512.0 * f64::from(in_rate);
@@ -544,6 +544,11 @@ mod tests {
             let cutoff = 0.4875 * control;
             let wc = 2.0 * PI * cutoff / fs_op;
             let reference = windowed_sinc_full(n, wc, beta);
+            assert_eq!(
+                reference.contains(&0.0),
+                has_zero,
+                "{in_rate} -> {out_rate}: presence of an exactly zero coefficient"
+            );
             assert_eq!(coeffs.len(), reference.len());
             for (i, (a, b)) in coeffs.iter().zip(&reference).enumerate() {
                 assert_eq!(
@@ -574,9 +579,7 @@ mod tests {
         // builder moves both sides identically and stays green. These stored
         // hashes pin the actual coefficient bits, so cross-version and
         // cross-platform drift is visible to `cargo test` on every CI
-        // platform. The pins were generated from prototypes verified
-        // byte-identical to published 0.3.0 by this release's cross-build
-        // coefficient compare.
+        // platform.
         let exact: &[(u32, u32, u32, usize, u64)] = &[
             // (in_rate, out_rate, m, num_taps, fnv1a of coefficient bytes)
             (48_000, 16_000, 3, 637, 0x5a4c_c495_c54a_41e7),

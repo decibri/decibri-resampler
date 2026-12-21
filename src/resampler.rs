@@ -35,9 +35,25 @@ use crate::ResamplerError;
 /// caller-owned buffer and may append nothing when the input is too small to
 /// produce a complete output sample, in which case the input is retained
 /// internally and contributes to a later call. The number of samples a call
-/// produces is the growth in the output buffer's length. Implementations append
-/// to the buffer and do not clear or reallocate it, so a caller that reuses one
-/// buffer across calls performs no per-call allocation in steady state.
+/// produces is the growth in the output buffer's length.
+///
+/// [`process`](Resampler::process) and [`flush`](Resampler::flush) append to
+/// the caller's buffer and never clear it. Growing the buffer reallocates it
+/// when its spare capacity is too small. Each call has a bound on what it
+/// appends, where `in` and `out` are the input and output rates.
+///
+/// - One `process` call of `n` input samples appends at most
+///   `ceil(n * out / in)` samples.
+/// - One `flush` appends at most `2 * latency_samples() + 1` samples.
+///
+/// A caller that reserves that much spare capacity before a call gets no
+/// allocation from the call.
+/// [`PolyphaseResampler`](crate::PolyphaseResampler) reports both bounds for
+/// an instance, with
+/// [`max_output_len`](crate::PolyphaseResampler::max_output_len) and
+/// [`max_flush_len`](crate::PolyphaseResampler::max_flush_len). With the
+/// `tracing` feature on, `flush` and `reset` emit a diagnostic event, and what
+/// a subscriber allocates to handle it is outside this contract.
 ///
 /// # End of stream: flush, then reset
 ///
