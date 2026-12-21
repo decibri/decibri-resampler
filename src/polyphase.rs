@@ -12,9 +12,10 @@
 //!   oversampled prototype with an exact-rational fixed-point phase accumulator
 //!   and linear interpolation between adjacent phases.
 //!
-//! All three share the unit-2 push-and-drain streaming discipline (a fixed-size
-//! mirrored input-history buffer, outputs emitted as their newest tap arrives),
-//! so chunk boundaries are invisible in the output for every engine.
+//! The exact and general engines share one push-and-drain streaming skeleton.
+//! It keeps a fixed-size mirrored input-history buffer and emits each output
+//! as its newest tap arrives. The identity engine copies its input. Chunk
+//! boundaries are therefore invisible in the output of every engine.
 
 use crate::kernel;
 use crate::resampler::Resampler;
@@ -130,8 +131,15 @@ impl<C: Core> Skeleton<C> {
         }
     }
 
+    /// The count of zero samples that `flush` feeds to drain the tail.
+    /// `PolyphaseResampler::max_flush_len` computes its bound from this
+    /// count, so the bound follows any change to it.
+    fn flush_input_len(&self) -> usize {
+        self.tpp - 1
+    }
+
     fn flush(&mut self, output: &mut Vec<f32>) {
-        for _ in 0..(self.tpp - 1) {
+        for _ in 0..self.flush_input_len() {
             self.push_and_drain(0.0, output);
         }
     }
@@ -490,6 +498,92 @@ impl PolyphaseResampler {
             "constructed resampler"
         );
         Ok(resampler)
+    }
+
+    /// Returns the most samples that one [`process`](Resampler::process) call
+    /// of `input_len` input samples can append.
+    ///
+    /// The bound is `ceil(input_len * out_rate / in_rate)`. The first call of
+    /// a stream reaches it, and no call exceeds it. For equal rates the bound
+    /// is `input_len`. A bound above `usize::MAX` saturates at `usize::MAX`.
+    ///
+    /// Reserve this much spare capacity before the call. The call then
+    /// appends without growing the buffer.
+    ///
+    /// ```
+    /// use decibri_resampler::{PolyphaseResampler, Resampler};
+    ///
+    /// let mut resampler = PolyphaseResampler::new(48_000, 16_000).unwrap();
+    /// let input = [0.0_f32; 480];
+    /// assert_eq!(resampler.max_output_len(input.len()), 160);
+    ///
+    /// let mut output = Vec::with_capacity(resampler.max_output_len(input.len()));
+    /// let capacity = output.capacity();
+    /// resampler.process(&input, &mut output).unwrap();
+    /// assert_eq!(output.len(), 160);
+    /// assert_eq!(output.capacity(), capacity);
+    /// ```
+    pub fn max_output_len(&self, input_len: usize) -> usize {
+        let input_len = u64::try_from(input_len).unwrap_or(u64::MAX);
+        usize::try_from(self.scale_len(input_len)).unwrap_or(usize::MAX)
+    }
+
+    /// Returns the most samples that one [`flush`](Resampler::flush) can
+    /// append for this instance.
+    ///
+    /// The value is the exact maximum over every stream the instance can
+    /// process, so some stream reaches it and none exceeds it. It never
+    /// exceeds `2 * latency_samples() + 1`, and it is `0` for equal rates. A
+    /// value above `usize::MAX` saturates at `usize::MAX`.
+    ///
+    /// Reserve this much spare capacity before the call. The call then
+    /// appends without growing the buffer.
+    ///
+    /// ```
+    /// use decibri_resampler::{PolyphaseResampler, Resampler};
+    ///
+    /// let mut resampler = PolyphaseResampler::new(48_000, 16_000).unwrap();
+    /// assert_eq!(resampler.max_flush_len(), 212);
+    /// assert!(resampler.max_flush_len() <= 2 * resampler.latency_samples() + 1);
+    ///
+    /// let mut output = Vec::new();
+    /// resampler.process(&[0.0_f32; 480], &mut output).unwrap();
+    /// output.reserve(resampler.max_flush_len());
+    /// let (len, capacity) = (output.len(), output.capacity());
+    /// resampler.flush(&mut output);
+    /// assert_eq!(output.len() - len, 212);
+    /// assert_eq!(output.capacity(), capacity);
+    /// ```
+    pub fn max_flush_len(&self) -> usize {
+        let zeros = match &self.engine {
+            Engine::Identity => return 0,
+            Engine::Exact(e) => e.flush_input_len(),
+            Engine::General(e) => e.flush_input_len(),
+        };
+        let zeros = u64::try_from(zeros).unwrap_or(u64::MAX);
+        usize::try_from(self.scale_len(zeros)).unwrap_or(usize::MAX)
+    }
+
+    /// `ceil(len * out_rate / in_rate)`, saturating at `u64::MAX`.
+    ///
+    /// Every engine emits output `k` when the input sample of index
+    /// `floor(k * in_rate / out_rate)` arrives. After `s` input samples, the
+    /// next `len` samples therefore yield
+    /// `ceil((s + len) * out_rate / in_rate) - ceil(s * out_rate / in_rate)`
+    /// outputs. That count never exceeds this value, and it equals this value
+    /// when `s * out_rate` is a multiple of `in_rate`.
+    fn scale_len(&self, len: u64) -> u64 {
+        let in_rate = u64::from(self.in_rate);
+        let out_rate = u64::from(self.out_rate);
+        // Split `len` so that no step overflows before the result does.
+        // `rest` is below `in_rate`, and a rate is below 2^32, so the product
+        // `rest * out_rate` fits in `u64`. A plain `len * out_rate` would
+        // wrap for a large `len` and give a bound that is too small.
+        let whole = len / in_rate;
+        let rest = len % in_rate;
+        whole
+            .saturating_mul(out_rate)
+            .saturating_add((rest * out_rate).div_ceil(in_rate))
     }
 
     /// Engine path label for diagnostics: `"identity"`, `"exact"`, or
@@ -1224,7 +1318,7 @@ mod tests {
         assert!(out2.is_empty());
     }
 
-    // ---- Unit 3: dispatch and the general engine ---------------------------
+    // ---- Dispatch and the general engine -----------------------------------
 
     #[test]
     fn dispatch_selects_the_right_engine() {
@@ -1430,6 +1524,69 @@ mod tests {
             .count()
     }
 
+    // The shipped coefficient tables, as the engines store them. Each row is
+    // (input rate, output rate, table length, negative-zero slots, FNV-1a
+    // hash).
+    //
+    // A row pins the table of its own rate pair. The cutoff is computed from
+    // the absolute rates. Its rounding can differ between two pairs on one
+    // construction path, so each pair needs its own pin.
+    //
+    // Together the rows take every construction path.
+    //
+    // - Both engines, each in both directions.
+    // - A row count `L` of 1, of a power of two, and of another value.
+    // - A prototype length that the rounding rule keeps, and one that it
+    //   raises.
+    // - A table with padding, and one without.
+    // - A prototype with a coefficient that is exactly zero, and one without.
+    // - `1023 -> 1024` and `1026 -> 1025`, on the two sides of
+    //   `MAX_EXACT_PHASES`.
+    const EXACT_TABLE_PINS: &[(u32, u32, usize, usize, u64)] = &[
+        (48_000, 16_000, 637, 3, 0x1108_b704_47b4_7158),
+        (44_100, 16_000, 93_600, 2, 0x8058_2cce_9b84_4207),
+        (8_000, 16_000, 426, 1, 0x07fc_ce47_528f_3226),
+        (11_025, 16_000, 136_320, 1, 0x319f_f9a1_83c1_87d3),
+        (22_050, 16_000, 93_760, 2, 0x0ae5_5a11_3dfb_a1a3),
+        (24_000, 16_000, 638, 3, 0xdebb_2ba5_d81b_a950),
+        (32_000, 16_000, 425, 1, 0x2c6e_9a1d_fdf8_3352),
+        (88_200, 16_000, 93_520, 2, 0xd01d_3600_eaa7_3dd3),
+        (96_000, 16_000, 1_273, 3, 0xe798_e7af_964c_5707),
+        (16_000, 48_000, 639, 3, 0xac3d_65b1_420d_42bc),
+        (16_000, 44_100, 93_492, 2, 0x05aa_c29a_5582_6620),
+        (8_000, 48_000, 1_278, 3, 0x538e_72d0_dc25_a687),
+        (22_050, 48_000, 68_160, 1, 0xdb7a_554b_df53_2b77),
+        (44_100, 48_000, 34_240, 1, 0x6ab3_f5dd_f9df_421b),
+        (88_200, 48_000, 31_200, 2, 0xf7eb_16a0_ae34_a84a),
+        (1_023, 1_024, 219_136, 0, 0x27ce_9c8a_65fd_5803),
+    ];
+    const GENERAL_TABLE_PINS: &[(u32, u32, usize, usize, u64)] = &[
+        (44_101, 16_000, 299_520, 0, 0x59f3_850c_028a_77e1),
+        (16_000, 44_101, 108_544, 1, 0x0563_8cc3_027d_471c),
+        (1_026, 1_025, 109_056, 0, 0x5ec0_9351_7200_ab4b),
+    ];
+
+    fn assert_table_pin(
+        in_rate: u32,
+        out_rate: u32,
+        table: &[f64],
+        slots: usize,
+        neg_zeros: usize,
+        pin: u64,
+    ) {
+        assert_eq!(table.len(), slots, "{in_rate}->{out_rate} table length");
+        assert_eq!(
+            count_negative_zeros(table),
+            neg_zeros,
+            "{in_rate}->{out_rate} negative-zero slot count"
+        );
+        let h = fnv1a_f64(table);
+        assert_eq!(
+            h, pin,
+            "{in_rate}->{out_rate} table hash {h:#018x} differs from the pin"
+        );
+    }
+
     #[test]
     fn shipped_tables_are_byte_pinned() {
         // The kernel tests pin the f64 prototype one stage upstream; this pins
@@ -1439,55 +1596,362 @@ mod tests {
         // zero tap) fails here even when it provably cannot move any output
         // sample. The negative-zero slot count is asserted separately because
         // the sign of a zero tap is the class a high-volume output A/B cannot
-        // see. The pinned hashes were generated from tables verified
-        // byte-identical to the widened published-0.3.0 tables by this
-        // release's cross-build coefficient compare.
-        let exact: &[(u32, u32, usize, usize, u64)] = &[
-            (48_000, 16_000, 637, 3, 0x1108_b704_47b4_7158),
-            (44_100, 16_000, 93_600, 2, 0x8058_2cce_9b84_4207),
-        ];
-        for &(in_rate, out_rate, slots, neg_zeros, pin) in exact {
+        // see.
+        for &(in_rate, out_rate, slots, neg_zeros, pin) in EXACT_TABLE_PINS {
             let r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
             let table = &r.as_exact().core.table;
-            assert_eq!(table.len(), slots, "{in_rate}->{out_rate} table length");
+            assert_table_pin(in_rate, out_rate, table, slots, neg_zeros, pin);
+        }
+        for &(in_rate, out_rate, slots, neg_zeros, pin) in GENERAL_TABLE_PINS {
+            let r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let table = &r.as_general().core.table;
+            assert_table_pin(in_rate, out_rate, table, slots, neg_zeros, pin);
+        }
+    }
+
+    // ---- Output bounds -----------------------------------------------------
+
+    // Every rate pair that `shipped_tables_are_byte_pinned` pins.
+    fn pinned_pairs() -> impl Iterator<Item = (u32, u32)> {
+        EXACT_TABLE_PINS
+            .iter()
+            .chain(GENERAL_TABLE_PINS)
+            .map(|&(in_rate, out_rate, ..)| (in_rate, out_rate))
+    }
+
+    // The outputs that `len` input samples yield after `before` earlier ones.
+    // The count follows from the definition of the output positions. Output
+    // `k` needs the input sample of index `floor(k * in / out)`. The
+    // arithmetic is in `u128`, so this reference cannot overflow.
+    fn outputs_between(in_rate: u32, out_rate: u32, before: u64, len: u64) -> u64 {
+        let outputs_within = |inputs: u64| -> u128 {
+            (u128::from(inputs) * u128::from(out_rate)).div_ceil(u128::from(in_rate))
+        };
+        u64::try_from(outputs_within(before + len) - outputs_within(before)).unwrap()
+    }
+
+    fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+
+    // Returns the state that an engine holds between two calls. The state is
+    // the phase of the exact engine or the remainder of the general engine,
+    // and it fixes which output comes next. `emitted` is the count of outputs
+    // so far. The assertion ties the engine's own state to that count.
+    fn assert_engine_state(r: &PolyphaseResampler, emitted: u64) -> usize {
+        match &r.engine {
+            Engine::Exact(e) => {
+                let (l, m) = (e.core.l as u64, e.core.m as u64);
+                let phase = ((u128::from(emitted) * u128::from(m)) % u128::from(l)) as usize;
+                assert_eq!(e.core.phase, phase, "exact phase after {emitted} outputs");
+                phase
+            }
+            Engine::General(e) => {
+                let rem = (u128::from(emitted) * u128::from(e.core.in_rate))
+                    % u128::from(e.core.out_rate);
+                assert_eq!(
+                    u128::from(e.core.rem),
+                    rem,
+                    "general remainder after {emitted} outputs"
+                );
+                rem as usize
+            }
+            Engine::Identity => panic!("the identity engine holds no state"),
+        }
+    }
+
+    #[test]
+    fn process_bound_is_reached_and_never_exceeded() {
+        // The call sizes of one cycle. A size of zero must append nothing.
+        const SIZES: [usize; 7] = [1, 0, 2, 3, 5, 8, 13];
+        // The cycles to run on a general engine, whose states are too many to
+        // visit each one.
+        const GENERAL_CYCLES: u64 = 64;
+        let input = signal(128);
+
+        for (in_rate, out_rate) in pinned_pairs() {
+            let context = format!("{in_rate}->{out_rate}");
+            let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let exact = matches!(r.engine, Engine::Exact(_));
+            let g = gcd(out_rate, in_rate);
+            // The state between two calls depends on the stream position
+            // modulo this period.
+            let period = u64::from(in_rate / g);
+            let phases = (out_rate / g) as usize;
+            let mut out = Vec::new();
+
+            // The first call of a stream reaches the bound, at every size.
+            for len in [1usize, 2, 3, 5, 8, 13, 64, 128] {
+                r.reset();
+                out.clear();
+                r.process(&input[..len], &mut out).unwrap();
+                assert_eq!(
+                    out.len(),
+                    r.max_output_len(len),
+                    "{context}: the first call of {len} samples must reach the bound"
+                );
+                assert!(!out.is_empty(), "{context}: the first call must append");
+            }
+
+            // One more size pads the cycle until its total is coprime to the
+            // period. The calls of each size then start at every stream
+            // position modulo the period, once in `period` cycles.
+            let base: u64 = SIZES.iter().map(|&s| s as u64).sum();
+            let pad = (1..=64u64)
+                .find(|&p| gcd_u64(base + p, period) == 1)
+                .expect("a pad of 64 or less makes the cycle coprime to the period");
+            let mut cycle: Vec<usize> = SIZES.to_vec();
+            cycle.push(pad as usize);
+            let cycles = if exact {
+                period
+            } else {
+                period.min(GENERAL_CYCLES)
+            };
+
+            let mut visited =
+                vec![vec![false; if exact { period as usize } else { 0 }]; cycle.len()];
+            let mut reached = vec![false; cycle.len()];
+            let mut states = std::collections::BTreeSet::new();
+            let mut position = 0u64;
+            let mut emitted = 0u64;
+            r.reset();
+            for _ in 0..cycles {
+                for (index, &len) in cycle.iter().enumerate() {
+                    states.insert(assert_engine_state(&r, emitted));
+                    out.clear();
+                    r.process(&input[..len], &mut out).unwrap();
+                    let appended = out.len();
+                    let bound = r.max_output_len(len);
+                    assert!(
+                        appended <= bound,
+                        "{context}: {appended} outputs from {len} samples at position {position} exceed the bound {bound}"
+                    );
+                    assert_eq!(
+                        appended as u64,
+                        outputs_between(in_rate, out_rate, position, len as u64),
+                        "{context}: output count of {len} samples at position {position}"
+                    );
+                    if exact {
+                        visited[index][(position % period) as usize] = true;
+                    }
+                    reached[index] |= appended == bound;
+                    position += len as u64;
+                    emitted += appended as u64;
+                }
+            }
+
+            if exact {
+                // Every size meets every state, and the engine passes through
+                // every phase that a call can start in.
+                for (index, seen) in visited.iter().enumerate() {
+                    assert!(
+                        seen.iter().all(|&v| v),
+                        "{context}: calls of {} samples missed a state",
+                        cycle[index]
+                    );
+                    assert!(
+                        reached[index],
+                        "{context}: no call of {} samples reached the bound",
+                        cycle[index]
+                    );
+                }
+                assert_eq!(
+                    states.len(),
+                    phases.min(period as usize),
+                    "{context}: phases met at the start of a call"
+                );
+            } else {
+                assert!(
+                    states.len() > 1,
+                    "{context}: the sample must hold more than one state"
+                );
+            }
+        }
+    }
+
+    // Flushes one stream for each state of the pair and checks every tail
+    // against `max_flush_len`.
+    fn assert_flush_bound(in_rate: u32, out_rate: u32) {
+        let context = format!("{in_rate}->{out_rate}");
+        let input = signal(4096);
+        let mut r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+        let (zeros, exact) = match &r.engine {
+            Engine::Exact(e) => (e.flush_input_len() as u64, true),
+            Engine::General(e) => (e.flush_input_len() as u64, false),
+            Engine::Identity => panic!("{context}: a pinned pair is never an identity"),
+        };
+        let g = gcd(out_rate, in_rate);
+        let period = u64::from(in_rate / g);
+        let phases = (out_rate / g) as usize;
+        let bound = r.max_flush_len();
+        assert!(
+            bound as u128 <= 2 * r.latency_samples() as u128 + 1,
+            "{context}: the flush bound {bound} exceeds 2 * latency + 1"
+        );
+
+        // The stream lengths to flush after. A stream needs one sample before
+        // `flush` drains anything, and a length of `period` puts the engine
+        // in the state of a stream start. The exact engine takes every state.
+        // The general engine takes a sample that holds the state of a stream
+        // start.
+        let lengths: Vec<u64> = if exact {
+            (1..=period).collect()
+        } else {
+            vec![1, 2, 3, 5, 8, 13, period]
+        };
+
+        let mut out = Vec::new();
+        let mut longest = 0usize;
+        let mut states = std::collections::BTreeSet::new();
+        for &length in &lengths {
+            r.reset();
+            out.clear();
+            let mut fed = 0u64;
+            while fed < length {
+                let chunk = (length - fed).min(input.len() as u64) as usize;
+                r.process(&input[..chunk], &mut out).unwrap();
+                fed += chunk as u64;
+            }
+            let before = out.len();
             assert_eq!(
-                count_negative_zeros(table),
-                neg_zeros,
-                "{in_rate}->{out_rate} negative-zero slot count"
+                before as u64,
+                outputs_between(in_rate, out_rate, 0, length),
+                "{context}: outputs of a stream of {length} samples"
             );
-            let h = fnv1a_f64(table);
+            states.insert(assert_engine_state(&r, before as u64));
+
+            r.flush(&mut out);
+            let tail = out.len() - before;
+            assert!(
+                tail <= bound,
+                "{context}: a flush after {length} samples appends {tail}, above the bound {bound}"
+            );
             assert_eq!(
-                h, pin,
-                "{in_rate}->{out_rate} table hash {h:#018x} differs from the pin"
+                tail as u64,
+                outputs_between(in_rate, out_rate, length, zeros),
+                "{context}: tail of a stream of {length} samples"
+            );
+            longest = longest.max(tail);
+        }
+
+        assert_eq!(
+            longest, bound,
+            "{context}: no flush reached the bound {bound}"
+        );
+        if exact {
+            assert_eq!(
+                states.len(),
+                phases.min(period as usize),
+                "{context}: phases met at a flush"
+            );
+        }
+    }
+
+    // The flush check covers the pinned pairs in two tests, one for each
+    // direction, so that the test harness runs the two halves in parallel.
+    #[test]
+    fn flush_bound_is_reached_and_never_exceeded_downsampling() {
+        let mut pairs = 0;
+        for (in_rate, out_rate) in pinned_pairs().filter(|&(i, o)| i > o) {
+            assert_flush_bound(in_rate, out_rate);
+            pairs += 1;
+        }
+        assert!(pairs > 0, "no downsampling pair is pinned");
+    }
+
+    #[test]
+    fn flush_bound_is_reached_and_never_exceeded_upsampling() {
+        let mut pairs = 0;
+        for (in_rate, out_rate) in pinned_pairs().filter(|&(i, o)| i < o) {
+            assert_flush_bound(in_rate, out_rate);
+            pairs += 1;
+        }
+        assert!(pairs > 0, "no upsampling pair is pinned");
+    }
+
+    #[test]
+    fn output_bounds_saturate_instead_of_overflowing() {
+        // Lengths on both sides of each point where a product could wrap.
+        let lengths: Vec<usize> = [
+            0u64,
+            1,
+            2,
+            3,
+            479,
+            480,
+            481,
+            u64::from(u32::MAX) - 1,
+            u64::from(u32::MAX),
+            1 << 32,
+            (1 << 32) + 1,
+            1 << 40,
+            (1 << 63) - 1,
+            1 << 63,
+            u64::MAX - 1,
+            u64::MAX,
+        ]
+        .iter()
+        .filter_map(|&v| usize::try_from(v).ok())
+        .chain([usize::MAX - 1, usize::MAX])
+        .collect();
+
+        // The pinned pairs, and pairs whose rates sit at the top of the
+        // `u32` range, where `rest * out_rate` in `scale_len` is largest.
+        let extreme = [
+            (1, 4_000_000_000),
+            (u32::MAX, u32::MAX - 1),
+            (u32::MAX - 1, u32::MAX),
+        ];
+        for (in_rate, out_rate) in pinned_pairs().chain(extreme) {
+            let r = PolyphaseResampler::new(in_rate, out_rate).unwrap();
+            let saturate = |value: u128| usize::try_from(value).unwrap_or(usize::MAX);
+            let scaled =
+                |len: u128| -> u128 { (len * u128::from(out_rate)).div_ceil(u128::from(in_rate)) };
+            for &len in &lengths {
+                assert_eq!(
+                    r.max_output_len(len),
+                    saturate(scaled(len as u128)),
+                    "{in_rate}->{out_rate}: max_output_len({len})"
+                );
+            }
+
+            let zeros = match &r.engine {
+                Engine::Exact(e) => e.flush_input_len(),
+                Engine::General(e) => e.flush_input_len(),
+                Engine::Identity => panic!("{in_rate}->{out_rate} must not be an identity"),
+            };
+            assert_eq!(
+                r.max_flush_len(),
+                saturate(scaled(zeros as u128)),
+                "{in_rate}->{out_rate}: max_flush_len"
+            );
+            assert!(
+                r.max_flush_len() as u128 <= 2 * r.latency_samples() as u128 + 1,
+                "{in_rate}->{out_rate}: the flush bound exceeds 2 * latency + 1"
             );
         }
 
-        let r = PolyphaseResampler::new(44_101, 16_000).unwrap();
-        let table = &r.as_general().core.table;
-        assert_eq!(table.len(), 299_520, "44101->16000 table length");
-        assert_eq!(
-            count_negative_zeros(table),
-            0,
-            "44101->16000 negative-zero slot count"
-        );
-        let h = fnv1a_f64(table);
-        assert_eq!(
-            h, 0x59f3_850c_028a_77e1,
-            "44101->16000 table hash {h:#018x} differs from the pin"
-        );
+        // The identity engine appends its input and holds no tail.
+        let identity = PolyphaseResampler::new(16_000, 16_000).unwrap();
+        for &len in &lengths {
+            assert_eq!(identity.max_output_len(len), len);
+        }
+        assert_eq!(identity.max_flush_len(), 0);
     }
 
     #[test]
     fn general_latency_pinned_for_16000_to_44101() {
-        // 16000 -> 44101 previously had no latency coverage anywhere. Its
-        // rounding remainder is nonzero but below one half (the saturation
-        // test's pair has a remainder of exactly zero), so this pin catches a
-        // ceil-direction regression of the latency rounding term, while
-        // general_latency_matches_impulse_peak (remainder above one half)
-        // catches truncation: the two general pairs bracket the term. The pin
-        // is the closed-form group delay
-        // round((N-1) * out / (2 * phases * in)); the impulse-peak assertion
-        // ties it to the realized filter.
+        // The latency rounds `(N-1) * out / (2 * phases * in)` to the nearest
+        // integer. For 16000 -> 44101 the fraction is nonzero and below one
+        // half, so this pin fails if the rounding becomes a ceiling.
+        // `general_latency_matches_impulse_peak` uses a pair whose fraction
+        // is above one half, so it fails if the rounding becomes a floor. The
+        // pair of `general_latency_saturates_instead_of_wrapping` has a
+        // fraction of zero and tells neither case apart. The impulse-peak
+        // assertion ties the pinned value to the realized filter.
         let r = PolyphaseResampler::new(16_000, 44_101).unwrap();
         assert_eq!(r.engine_kind(), EngineKind::General);
         assert_eq!(r.latency_samples(), 292);

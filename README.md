@@ -23,7 +23,7 @@ A streaming, anti-aliased sample-rate resampler for mono `f32` audio.
 - Deterministic by construction: a fixed accumulation order, no fused multiply-add, and no platform-dependent transcendentals in the coefficient path.
 - Reports its algorithmic latency in output samples (106 for 48000 to 16000 and 44100 to 16000).
 - Identity bypass at equal input and output rates: byte-identical passthrough with zero added latency.
-- No per-call heap allocation in steady state.
+- `process` and `flush` append to the caller's buffer, and growing the buffer reallocates it when its spare capacity is too small. One `process` call of `n` input samples appends at most `ceil(n * out / in)` samples, where `in` and `out` are the input and output rates. One `flush` appends at most `2 * latency_samples() + 1` samples. A caller that reserves that much capacity in advance gets no allocation from these calls.
 - Exact handling of common integer-Hz conversions, with an arbitrary-ratio path for other rates.
 - Optional `tracing` diagnostics at construction, flush, and reset, behind the off-by-default `tracing` feature; without the feature the crate has no dependency on `tracing` and the emit sites compile to nothing.
 
@@ -53,6 +53,8 @@ assert!(!output.is_empty());
 The crate's public surface is the `Resampler` trait, implemented by `PolyphaseResampler`. Input and output are a single mono `f32` channel; channel handling and sample-format conversion are out of scope.
 
 - `PolyphaseResampler::new(in_rate, out_rate)` constructs a resampler for a fixed input and output rate pair. It returns `ResamplerError::ZeroSampleRate` if either rate is zero, and `ResamplerError::RatePairUnsupported` if the pair would require an anti-aliasing filter beyond the supported maximum length (reachable only for pathological integer rates, never for real audio rates).
+- `PolyphaseResampler::max_output_len(input_len) -> usize` returns the most samples that one `process` call of `input_len` input samples can append to the output buffer.
+- `PolyphaseResampler::max_flush_len() -> usize` returns the most samples that one `flush` can append to the output buffer.
 - `process(&[f32], &mut Vec<f32>) -> Result<(), ResamplerError>` consumes an input chunk of any length and appends the resampled output, which is variable in length and may be empty for a small input. It returns `ResamplerError::ProcessAfterFlush` when called after `flush` with no intervening `reset`; the rejected call consumes nothing, appends nothing, and changes no state.
 - `flush(&mut Vec<f32>)` drains the group-delay tail into the output buffer at end of stream.
 - `latency_samples() -> usize` reports the constant algorithmic latency in output samples.

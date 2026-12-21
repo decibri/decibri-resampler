@@ -2,16 +2,14 @@
 //!
 //! Usage: dump <in_rate> <out_rate> <target_outputs> <out_path>
 //!
-//! Everything (signal, chunk sizes, stream lengths, lifecycle choices) derives
-//! from one fixed xorshift32 stream consumed in a fixed order, so two builds of
-//! this identical file over the same library API produce output files that are
-//! comparable sample-for-sample. Every stream ends with a flush followed by an
-//! explicit reset, the one documented restart path: process after flush is
-//! rejected from 0.4.0, so the restart is always explicit. Chunk seams, flush
-//! tails, and the reset restart are exercised at volume. Under 0.3.1 and
-//! earlier the explicit reset produces the same output as the removed
-//! auto-restart path, so dumps from this source are comparable across that
-//! boundary.
+//! One fixed xorshift32 stream, read in a fixed order, sets the signal, the
+//! chunk sizes, the empty calls and the stream lengths. Two builds of this
+//! file over the same library API therefore write files that compare sample
+//! for sample.
+//!
+//! Every stream ends with a `flush` followed by a `reset`. The library
+//! rejects `process` after `flush`, so `reset` is the one way to start the
+//! next stream. The run covers many chunk seams, flush tails and restarts.
 
 use decibri_resampler::{PolyphaseResampler, Resampler};
 use std::fs::File;

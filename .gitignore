@@ -2,7 +2,6 @@
 /target/
 **/*.rs.bk
 
-# Claude Code local settings
 .claude/
 
 # IDE
