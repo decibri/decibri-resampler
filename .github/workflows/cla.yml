@@ -12,8 +12,8 @@ permissions:
 
 jobs:
   cla:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
-      - uses: decibri/decibri-cla-action@v1
+      - uses: decibri/decibri-cla-action@df302efd816125bd596dd62fdc1896e467b74151 # v1
         with:
           store-token: ${{ secrets.CLA_STORE_TOKEN }}
